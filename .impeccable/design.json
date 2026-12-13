@@ -1,0 +1,325 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-12-13T03:25:18Z",
+  "title": "Design System: UTM station",
+  "extensions": {
+    "colorMeta": {
+      "sidebar": {
+        "role": "neutral",
+        "displayName": "Rail graphite",
+        "canonical": "#0f0f10",
+        "tonalRamp": ["#0f0f10", "#141415", "#19191b", "#232325", "#2a2a2d", "#85858b", "#a1a1a6", "#ededed"]
+      },
+      "page": {
+        "role": "neutral",
+        "displayName": "Page graphite",
+        "canonical": "#141415",
+        "tonalRamp": ["#0f0f10", "#141415", "#19191b", "#232325", "#2a2a2d", "#85858b", "#a1a1a6", "#ededed"]
+      },
+      "card": {
+        "role": "neutral",
+        "displayName": "Card graphite",
+        "canonical": "#19191b",
+        "tonalRamp": ["#0f0f10", "#141415", "#19191b", "#232325", "#2a2a2d", "#85858b", "#a1a1a6", "#ededed"]
+      },
+      "raised": {
+        "role": "neutral",
+        "displayName": "Raised graphite",
+        "canonical": "#232325",
+        "tonalRamp": ["#0f0f10", "#141415", "#19191b", "#232325", "#2a2a2d", "#85858b", "#a1a1a6", "#ededed"]
+      },
+      "raised-hover": {
+        "role": "neutral",
+        "displayName": "Raised hover",
+        "canonical": "#2a2a2d",
+        "tonalRamp": ["#0f0f10", "#141415", "#19191b", "#232325", "#2a2a2d", "#85858b", "#a1a1a6", "#ededed"]
+      },
+      "ink": {
+        "role": "primary",
+        "displayName": "Instrument white",
+        "canonical": "#ededed",
+        "tonalRamp": ["#0f0f10", "#141415", "#19191b", "#232325", "#2a2a2d", "#85858b", "#a1a1a6", "#ededed"]
+      },
+      "ink-hover": {
+        "role": "primary",
+        "displayName": "Action hover white",
+        "canonical": "#ffffff",
+        "tonalRamp": ["#0b0b0b", "#252525", "#424242", "#616161", "#828282", "#a5a5a5", "#c9c9c9", "#eeeeee"]
+      },
+      "secondary": {
+        "role": "neutral",
+        "displayName": "Secondary text",
+        "canonical": "#a1a1a6",
+        "tonalRamp": ["#0f0f10", "#141415", "#19191b", "#232325", "#2a2a2d", "#85858b", "#a1a1a6", "#ededed"]
+      },
+      "muted": {
+        "role": "neutral",
+        "displayName": "Muted text",
+        "canonical": "#85858b",
+        "tonalRamp": ["#0f0f10", "#141415", "#19191b", "#232325", "#2a2a2d", "#85858b", "#a1a1a6", "#ededed"]
+      },
+      "hairline": {
+        "role": "neutral",
+        "displayName": "Hairline",
+        "canonical": "rgba(237, 237, 237, 0.08)",
+        "tonalRamp": ["#0f0f10", "#141415", "#19191b", "#232325", "#2a2a2d", "#85858b", "#a1a1a6", "#ededed"]
+      },
+      "accent": {
+        "role": "secondary",
+        "displayName": "Focus blue",
+        "canonical": "#3b82f6",
+        "tonalRamp": ["#090059", "#00037d", "#0034a3", "#0e59c9", "#367df0", "#59a2ff", "#7dc7ff", "#a1eeff"]
+      },
+      "signal": {
+        "role": "secondary",
+        "displayName": "Signal cyan",
+        "canonical": "#38bdf8",
+        "tonalRamp": ["#00063a", "#00295c", "#004a7e", "#006ba2", "#008ec7", "#28b3ed", "#5ad8ff", "#83feff"]
+      },
+      "lamp-green": {
+        "role": "tertiary",
+        "displayName": "Hardware green",
+        "canonical": "#4cc38a",
+        "tonalRamp": ["#001700", "#003607", "#005625", "#007744", "#0e9a64", "#47bf86", "#70e4a9", "#97ffce"]
+      },
+      "lamp-amber": {
+        "role": "tertiary",
+        "displayName": "Hardware amber",
+        "canonical": "#e5a93c",
+        "tonalRamp": ["#260000", "#471200", "#683300", "#8b5400", "#af7600", "#d49926", "#fabd53", "#ffe37b"]
+      },
+      "lamp-red": {
+        "role": "tertiary",
+        "displayName": "Hardware red",
+        "canonical": "#e5484d",
+        "tonalRamp": ["#3e0000", "#650000", "#8d0000", "#b60d26", "#de4148", "#ff6969", "#ff8f8c", "#ffb5b0"]
+      },
+      "scrim": {
+        "role": "neutral",
+        "displayName": "Drawer scrim",
+        "canonical": "rgba(0, 0, 0, 0.45)",
+        "tonalRamp": ["#0f0f10", "#141415", "#19191b", "#232325", "#2a2a2d", "#85858b", "#a1a1a6", "#ededed"]
+      },
+      "selection": {
+        "role": "secondary",
+        "displayName": "Text selection",
+        "canonical": "rgba(59, 130, 246, 0.35)",
+        "tonalRamp": ["#090059", "#00037d", "#0034a3", "#0e59c9", "#367df0", "#59a2ff", "#7dc7ff", "#a1eeff"]
+      }
+    },
+    "typographyMeta": {
+      "wordmark": {
+        "displayName": "Wordmark",
+        "purpose": "Rail name. IBM Plex Sans 15px, weight 500, line-height 1.45."
+      },
+      "title": {
+        "displayName": "Title",
+        "purpose": "Page titles, section titles, table headers, and button labels. IBM Plex Sans 14px, weight 500, line-height 1.45."
+      },
+      "body": {
+        "displayName": "Body",
+        "purpose": "Sentences, nav labels, and field values. IBM Plex Sans 14px, weight 400, line-height 1.45."
+      },
+      "label": {
+        "displayName": "Label",
+        "purpose": "Field labels, segment labels, the demo chip, and text actions. IBM Plex Sans 13px, weight 400, line-height 1.45."
+      },
+      "meta": {
+        "displayName": "Meta",
+        "purpose": "Hints and captions. IBM Plex Sans 12px, weight 400, line-height 1.45."
+      },
+      "display": {
+        "displayName": "Display",
+        "purpose": "Sensor pair. IBM Plex Mono 32px, weight 500, line-height 1, tabular numerals."
+      },
+      "telemetry": {
+        "displayName": "Telemetry",
+        "purpose": "Readings in the status bar, tables, and definition lists. IBM Plex Mono 14px, weight 400, tabular numerals."
+      },
+      "telemetry-meta": {
+        "displayName": "Telemetry meta",
+        "purpose": "Addresses, format lines, detection labels, and logs. IBM Plex Mono 12px, weight 400, tabular numerals."
+      }
+    },
+    "shadows": [],
+    "motion": [
+      {
+        "name": "ease-standard",
+        "value": "cubic-bezier(0.22, 1, 0.36, 1)",
+        "purpose": "Hover, press, toggle, field border, and progress width."
+      },
+      {
+        "name": "duration-state",
+        "value": "150ms",
+        "purpose": "Background, color, border, opacity, switch thumb, and progress width."
+      },
+      {
+        "name": "live-dot",
+        "value": "opacity 1 to 0.4, 1.8s cubic-bezier(0.22, 1, 0.36, 1) infinite",
+        "purpose": "The only resting pulse. Removed when reduced motion is requested."
+      },
+      {
+        "name": "lamp-flash",
+        "value": "opacity 1 to 0.2, 0.7s steps(2, end), 3 iterations",
+        "purpose": "Stacklight blink on command. Removed when reduced motion is requested."
+      }
+    ],
+    "breakpoints": [
+      { "name": "sm", "value": "640px" },
+      { "name": "md", "value": "768px" },
+      { "name": "xl", "value": "1280px" }
+    ],
+    "rounded": [
+      { "name": "sm", "value": "4px", "purpose": "Segment, switch thumb, progress track, thumbnail." },
+      { "name": "md", "value": "8px", "purpose": "Buttons, fields, nav items, chips, switches, segmented tracks." },
+      { "name": "inset", "value": "12px", "purpose": "Inset readouts and the sync payload." },
+      { "name": "panel", "value": "16px", "purpose": "Panels and the stacklight housing." }
+    ]
+  },
+  "components": [
+    {
+      "name": "Primary Button",
+      "kind": "button",
+      "refersTo": "button-primary",
+      "description": "Committing action. Instrument white on page graphite.",
+      "html": "<button class=\"ds-btn-primary\" type=\"button\">Train YOLOv8n</button>",
+      "css": ".ds-btn-primary { background: #ededed; color: #141415; height: 36px; padding: 0 16px; border: 1px solid transparent; border-radius: 8px; font-family: \"IBM Plex Sans\", Geist, ui-sans-serif, system-ui, sans-serif; font-size: 14px; font-weight: 500; cursor: pointer; transition: background-color 150ms cubic-bezier(0.22, 1, 0.36, 1), color 150ms cubic-bezier(0.22, 1, 0.36, 1), border-color 150ms cubic-bezier(0.22, 1, 0.36, 1), opacity 150ms cubic-bezier(0.22, 1, 0.36, 1); } .ds-btn-primary:hover { background: #ffffff; } .ds-btn-primary:focus-visible { outline: 1px solid #3b82f6; outline-offset: 2px; } .ds-btn-primary:disabled { opacity: 0.4; cursor: not-allowed; }"
+    },
+    {
+      "name": "Quiet Button",
+      "kind": "button",
+      "refersTo": "button-quiet",
+      "description": "Secondary action. Raised graphite, hairline, instrument-white text.",
+      "html": "<button class=\"ds-btn-quiet\" type=\"button\">Snap frame</button>",
+      "css": ".ds-btn-quiet { background: #232325; color: #ededed; height: 36px; padding: 0 16px; border: 1px solid rgba(237, 237, 237, 0.08); border-radius: 8px; font-family: \"IBM Plex Sans\", Geist, ui-sans-serif, system-ui, sans-serif; font-size: 14px; font-weight: 500; cursor: pointer; transition: background-color 150ms cubic-bezier(0.22, 1, 0.36, 1), color 150ms cubic-bezier(0.22, 1, 0.36, 1), border-color 150ms cubic-bezier(0.22, 1, 0.36, 1), opacity 150ms cubic-bezier(0.22, 1, 0.36, 1); } .ds-btn-quiet:hover { background: #2a2a2d; } .ds-btn-quiet:focus-visible { outline: 1px solid #3b82f6; outline-offset: 2px; } .ds-btn-quiet:disabled { opacity: 0.4; cursor: not-allowed; }"
+    },
+    {
+      "name": "Text Field",
+      "kind": "input",
+      "refersTo": "input",
+      "description": "Raised field with a secondary label. Mono when the value is an address, barcode, or reading.",
+      "html": "<label class=\"ds-field\"><span class=\"ds-field-label\">Broker host</span><input class=\"ds-input\" value=\"10.20.21.15\" /></label>",
+      "css": ".ds-field { display: block; font-family: \"IBM Plex Sans\", Geist, ui-sans-serif, system-ui, sans-serif; } .ds-field-label { display: block; margin-bottom: 8px; color: #a1a1a6; font-size: 13px; } .ds-input { height: 36px; width: 220px; border-radius: 8px; background: #232325; color: #ededed; border: 1px solid rgba(237, 237, 237, 0.08); padding: 0 12px; font-family: \"IBM Plex Mono\", ui-monospace, monospace; font-size: 14px; font-variant-numeric: tabular-nums; transition: border-color 150ms cubic-bezier(0.22, 1, 0.36, 1); } .ds-input::placeholder { color: #a1a1a6; } .ds-input:focus { border-color: #3b82f6; outline: none; } .ds-input:focus-visible { outline: 1px solid #3b82f6; outline-offset: 2px; }"
+    },
+    {
+      "name": "Switch",
+      "kind": "custom",
+      "refersTo": "switch-on",
+      "description": "Lamp and fallback toggle. On is instrument white; off is raised graphite.",
+      "html": "<button class=\"ds-switch is-on\" type=\"button\" role=\"switch\" aria-checked=\"true\"><span class=\"ds-switch-thumb\"></span></button>",
+      "css": ".ds-switch { position: relative; height: 20px; width: 36px; border-radius: 8px; border: 1px solid rgba(237, 237, 237, 0.08); background: #232325; padding: 0; cursor: pointer; } .ds-switch.is-on { background: #ededed; } .ds-switch-thumb { position: absolute; top: 3px; left: 3px; height: 12px; width: 12px; border-radius: 4px; background: #a1a1a6; transition: left 150ms cubic-bezier(0.22, 1, 0.36, 1), background-color 150ms cubic-bezier(0.22, 1, 0.36, 1); } .ds-switch.is-on .ds-switch-thumb { left: 16px; background: #141415; } .ds-switch:focus-visible { outline: 1px solid #3b82f6; outline-offset: 2px; }"
+    },
+    {
+      "name": "Sidebar navigation",
+      "kind": "nav",
+      "refersTo": "nav-item-active",
+      "description": "Rail link. Active is raised graphite and instrument white. Inactive is secondary text.",
+      "html": "<nav class=\"ds-nav\"><a class=\"ds-nav-link is-active\" href=\"#\">Station</a><a class=\"ds-nav-link\" href=\"#\">Capture &amp; train</a></nav>",
+      "css": ".ds-nav { display: flex; flex-direction: column; gap: 4px; width: 216px; padding: 12px; background: #0f0f10; font-family: \"IBM Plex Sans\", Geist, ui-sans-serif, system-ui, sans-serif; } .ds-nav-link { display: flex; align-items: center; height: 36px; padding: 0 12px; border-radius: 8px; color: #a1a1a6; font-size: 14px; text-decoration: none; transition: background-color 150ms cubic-bezier(0.22, 1, 0.36, 1), color 150ms cubic-bezier(0.22, 1, 0.36, 1); } .ds-nav-link:hover { color: #ededed; } .ds-nav-link.is-active { background: #232325; color: #ededed; } .ds-nav-link:focus-visible { outline: 1px solid #3b82f6; outline-offset: 2px; }"
+    },
+    {
+      "name": "Mode switch",
+      "kind": "custom",
+      "refersTo": "segment-selected",
+      "description": "Camera header switch. The selected segment is instrument white on a raised track.",
+      "html": "<div class=\"ds-mode\" role=\"group\"><button class=\"ds-mode-btn\" type=\"button\">UI mode</button><button class=\"ds-mode-btn is-selected\" type=\"button\">Responder mode</button></div>",
+      "css": ".ds-mode { display: inline-flex; border-radius: 8px; background: #232325; padding: 4px; font-family: \"IBM Plex Sans\", Geist, ui-sans-serif, system-ui, sans-serif; } .ds-mode-btn { height: 32px; padding: 0 16px; border: 0; border-radius: 4px; background: transparent; color: #a1a1a6; font-size: 13px; font-weight: 500; cursor: pointer; transition: background-color 150ms cubic-bezier(0.22, 1, 0.36, 1), color 150ms cubic-bezier(0.22, 1, 0.36, 1); } .ds-mode-btn.is-selected { background: #ededed; color: #141415; } .ds-mode-btn:focus-visible { outline: 1px solid #3b82f6; outline-offset: 2px; }"
+    },
+    {
+      "name": "Panel",
+      "kind": "card",
+      "refersTo": "panel",
+      "description": "Hairline card on page graphite. Header rule, no shadow.",
+      "html": "<section class=\"ds-panel\"><header class=\"ds-panel-head\"><h2 class=\"ds-panel-title\">DHT11</h2></header><p class=\"ds-panel-copy\">Temperature and humidity from the station sensor.</p></section>",
+      "css": ".ds-panel { width: 320px; background: #19191b; color: #ededed; border: 1px solid rgba(237, 237, 237, 0.08); border-radius: 16px; font-family: \"IBM Plex Sans\", Geist, ui-sans-serif, system-ui, sans-serif; } .ds-panel-head { padding: 12px 16px; border-bottom: 1px solid rgba(237, 237, 237, 0.08); } .ds-panel-title { margin: 0; font-size: 14px; font-weight: 500; } .ds-panel-copy { margin: 0; padding: 16px; color: #a1a1a6; font-size: 14px; line-height: 1.45; }"
+    },
+    {
+      "name": "Status bar",
+      "kind": "custom",
+      "refersTo": "chip",
+      "description": "Live dot, mode label, mono readings, and the demo chip.",
+      "html": "<header class=\"ds-status\"><span class=\"ds-live-dot\"></span><span>Responder armed</span><span class=\"ds-num\">22.4 °C</span><span class=\"ds-num\">48 %RH</span><span class=\"ds-status-end\"><span class=\"ds-clock\">15:04:12</span><span class=\"ds-chip\">Demo simulation</span></span></header>",
+      "css": ".ds-status { display: flex; align-items: center; gap: 16px; height: 48px; padding: 0 24px; background: #141415; color: #ededed; border-bottom: 1px solid rgba(237, 237, 237, 0.08); font-family: \"IBM Plex Sans\", Geist, ui-sans-serif, system-ui, sans-serif; font-size: 14px; } .ds-live-dot { width: 8px; height: 8px; border-radius: 999px; background: #4cc38a; animation: ds-live-dot 1.8s cubic-bezier(0.22, 1, 0.36, 1) infinite; } .ds-num { color: #a1a1a6; font-family: \"IBM Plex Mono\", ui-monospace, monospace; font-variant-numeric: tabular-nums; } .ds-status-end { margin-left: auto; display: flex; align-items: center; gap: 12px; } .ds-clock { color: #85858b; font-family: \"IBM Plex Mono\", ui-monospace, monospace; font-variant-numeric: tabular-nums; } .ds-chip { border: 1px solid rgba(237, 237, 237, 0.08); border-radius: 8px; background: #232325; color: #a1a1a6; padding: 4px 10px; font-size: 13px; } @keyframes ds-live-dot { 0%, 100% { opacity: 1; } 50% { opacity: 0.4; } }"
+    },
+    {
+      "name": "Stacklight",
+      "kind": "custom",
+      "refersTo": "panel",
+      "description": "Tactile tower. An on lamp is the hardware colour. An off lamp is raised graphite.",
+      "html": "<section class=\"ds-tower\"><div class=\"ds-tower-body\"><span class=\"ds-tower-cap\"></span><span class=\"ds-lamp is-on\" style=\"background:#e5484d\"></span><span class=\"ds-lamp\"></span><span class=\"ds-lamp is-on\" style=\"background:#4cc38a\"></span></div><span class=\"ds-tower-stem\"></span></section>",
+      "css": ".ds-tower { display: flex; flex-direction: column; align-items: center; width: 64px; } .ds-tower-body { display: flex; flex-direction: column; align-items: center; gap: 8px; width: 100%; border: 1px solid rgba(237, 237, 237, 0.08); border-radius: 16px; background: #0f0f10; padding: 12px 8px; } .ds-tower-cap { width: 32px; height: 8px; border-radius: 4px; background: #232325; } .ds-lamp { width: 36px; height: 36px; border-radius: 999px; border: 1px solid rgba(237, 237, 237, 0.08); background: #232325; } .ds-tower-stem { width: 8px; height: 12px; border-radius: 0 0 4px 4px; background: #232325; }"
+    }
+  ],
+  "narrative": {
+    "northStar": "The Benchtop Console",
+    "overview": "The UTM station workstation is a benchtop console: a dark graphite instrument for one operator, quiet and exact. Density comes from hairline panels and a short type ramp, not from decoration. The shell is a rail, a status bar, and a page. Colour is scarce, and when it appears it is a lamp, a live state, a focus ring, or a reading.\n\nIBM Plex Sans carries the interface at one reading size. IBM Plex Mono carries telemetry with tabular numerals, including the large sensor figures. Motion is a short ease on colour and fill. The live status dot is the only element that pulses at rest. Depth is a tonal step from the rail through the page and the card to a raised control, edged by one hairline.",
+    "keyCharacteristics": [
+      "Graphite tonal stack with hairline borders and no drop shadows",
+      "Instrument-white primary actions; blue only for focus, selection, and data strokes",
+      "IBM Plex Sans for the interface, IBM Plex Mono for tabular telemetry",
+      "16px panels, 8px controls, 4px inner segments",
+      "A live status dot beside monospace readings"
+    ],
+    "rules": [
+      {
+        "name": "The Hardware Colour Rule",
+        "body": "Green, amber, and red are the stacklight, the live dot, notice dots, and model status. Untrained status uses muted text. Focus blue is the focus ring, text selection, and the radio accent. Signal cyan is the detection stroke and the temperature series. The rest of the chrome stays graphite or instrument white.",
+        "section": "colors"
+      },
+      {
+        "name": "The Off-White Action Rule",
+        "body": "A primary button is instrument white with page-graphite text. Quiet buttons are raised graphite with a hairline. Lamp colours and the blues are never button fills.",
+        "section": "colors"
+      },
+      {
+        "name": "The Tabular Telemetry Rule",
+        "body": "Hosts, ports, sensor readings, latencies, counts, timestamps, barcodes, addresses, and logs use IBM Plex Mono with tabular numerals. Sentences and control labels stay in IBM Plex Sans.",
+        "section": "typography"
+      },
+      {
+        "name": "The Flat Title Rule",
+        "body": "Page and section titles are the body size at weight 500. The rail wordmark is 15px at the same weight. Larger type is for readings, not headings.",
+        "section": "typography"
+      },
+      {
+        "name": "The Sentence Case Rule",
+        "body": "Headings, buttons, and labels are sentence case, without a trailing period, italic, or uppercase styling.",
+        "section": "typography"
+      },
+      {
+        "name": "The Rail Rule",
+        "body": "From 768px up the shell is a 240px rail and a page column. Below that, the rail stacks full width. The status bar is 48px. Page padding is 16px below 768px and 24px from 768px up. Workspace columns stack until 1280px, then sit on a 16px gap.",
+        "section": "layout"
+      },
+      {
+        "name": "The Tonal Stack Rule",
+        "body": "Depth is four graphite steps, rail then page then card then raised, separated by a 1px hairline at 8% instrument white. There is no drop shadow. The quiet-button hover steps to raised hover. The product drawer is the only overlay, on a 45% black scrim.",
+        "section": "elevation"
+      },
+      {
+        "name": "The Radius Steps Rule",
+        "body": "Panels are 16px. Inset readouts are 12px. Controls, fields, nav items, chips, and segmented tracks are 8px. Segments, switch thumbs, progress tracks, and thumbnails inside them are 4px. Lamps and the live dot are circles.",
+        "section": "shapes"
+      },
+      {
+        "name": "The Press Rule",
+        "body": "Hover, press, and toggles change background, color, border, or opacity over 150ms with cubic-bezier(0.22, 1, 0.36, 1). Controls do not scale. Transitions list the properties they change. The live dot is the only resting pulse. A lamp flash is a three-step blink on command, and both animations stop when reduced motion is requested.",
+        "section": "components"
+      }
+    ],
+    "dos": [
+      "Do colour the 8px live dot green when the responder is armed, amber in UI mode, and red when the Pi is unreachable and the run is not simulated.",
+      "Do keep a demo run labeled \"Demo simulation\" in the status bar.",
+      "Do use tabular numerals on every sensor, latency, count, timestamp, barcode, and address.",
+      "Do show a 1px focus-blue outline, 2px outside the control, on keyboard focus.",
+      "Do stop the live-dot pulse and the lamp flash when reduced motion is requested."
+    ],
+    "donts": [
+      "Don't add drop shadows, hue gradients, glows, or coloured shadows.",
+      "Don't fill a button or a panel with focus blue, signal cyan, or a lamp colour.",
+      "Don't pulse any resting element except the live status dot.",
+      "Don't scale a control on hover, and don't transition every property at once.",
+      "Don't use emoji, exclamation marks, italic, or uppercase labels."
+    ]
+  }
+}
