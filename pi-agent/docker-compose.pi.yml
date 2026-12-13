@@ -1,0 +1,25 @@
+# Run on the Raspberry Pi 5 (UTM-RPi). Host networking publishes port 8090
+# on the Pi's LAN address. /dev/video0 must exist; the process keeps that
+# device open and only flips a mode flag between UI and responder.
+#
+#   docker compose -f docker-compose.pi.yml up -d --build
+#
+# Hardware-only image, without the YOLOv8 wheels:
+#   docker compose -f docker-compose.pi.yml build --build-arg INSTALL_VISION=0
+
+services:
+  pi-agent:
+    build: .
+    restart: unless-stopped
+    privileged: true
+    network_mode: host
+    devices:
+      - /dev/video0:/dev/video0
+    volumes:
+      - /sys/bus/iio:/sys/bus/iio:ro
+      - pi-data:/data
+    environment:
+      PI_DATA: /data
+
+volumes:
+  pi-data:

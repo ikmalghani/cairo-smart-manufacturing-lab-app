@@ -1,0 +1,19 @@
+# UTM station workstation. Run this on any machine on the LAN.
+# The UI is served at http://<this-host>:8080 and talks to the Pi and the
+# inference worker over the addresses saved in Connect.
+
+services:
+  web:
+    build: ./web
+    ports:
+      - "8080:8080"
+    volumes:
+      - station-data:/data
+    environment:
+      DATA_DIR: /data
+      STATION_DB: /data/station.db
+      STATIC_DIR: /app/static
+    restart: unless-stopped
+
+volumes:
+  station-data:

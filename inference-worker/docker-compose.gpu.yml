@@ -1,0 +1,16 @@
+# Layer this file on docker-compose.worker.yml for an NVIDIA GPU host.
+# Requires the NVIDIA container toolkit on the machine.
+#
+#   docker compose -f docker-compose.worker.yml -f docker-compose.gpu.yml up -d
+
+services:
+  inference-worker:
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    environment:
+      NVIDIA_VISIBLE_DEVICES: all

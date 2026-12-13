@@ -1,0 +1,15 @@
+node_modules/
+dist/
+__pycache__/
+*.pyc
+.venv/
+venv/
+data/
+*.db
+*.pt
+runs/
+.DS_Store
+.impeccable/review/
+web/frontend/node_modules/
+web/frontend/dist/
+**/.pytest_cache/

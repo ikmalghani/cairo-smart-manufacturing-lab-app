@@ -1,0 +1,169 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  color-scheme: dark;
+  --ease: cubic-bezier(0.22, 1, 0.36, 1);
+  --line: rgba(237, 237, 237, 0.08);
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  background: #141415;
+  color: #ededed;
+  font-family: "IBM Plex Sans", Geist, ui-sans-serif, system-ui, sans-serif;
+  font-size: 14px;
+  font-weight: 400;
+  line-height: 1.45;
+}
+
+::selection {
+  background: rgba(59, 130, 246, 0.35);
+  color: #ededed;
+}
+
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #232325;
+  border-radius: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+:focus-visible {
+  outline: 1px solid #3b82f6;
+  outline-offset: 2px;
+}
+
+button,
+input,
+select,
+textarea {
+  font: inherit;
+  color: inherit;
+}
+
+input[type="number"]::-webkit-outer-spin-button,
+input[type="number"]::-webkit-inner-spin-button {
+  margin: 0;
+  -webkit-appearance: none;
+}
+
+input[type="radio"],
+input[type="checkbox"] {
+  accent-color: #3b82f6;
+}
+
+.num {
+  font-family: "IBM Plex Mono", ui-monospace, monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+.press {
+  transition: background-color 150ms var(--ease), color 150ms var(--ease), border-color 150ms var(--ease), opacity 150ms var(--ease);
+}
+
+.panel {
+  background: #19191b;
+  border: 1px solid var(--line);
+  border-radius: 16px;
+}
+
+.field {
+  height: 36px;
+  width: 100%;
+  border-radius: 8px;
+  background: #232325;
+  color: #ededed;
+  border: 1px solid var(--line);
+  padding: 0 12px;
+  transition: border-color 150ms var(--ease);
+}
+
+.field:focus {
+  border-color: #3b82f6;
+}
+
+.field::placeholder {
+  color: #a1a1a6;
+}
+
+.btn {
+  height: 36px;
+  border-radius: 8px;
+  padding: 0 16px;
+  font-weight: 500;
+  border: 1px solid transparent;
+}
+
+.btn-primary {
+  background: #ededed;
+  color: #141415;
+}
+
+.btn-primary:hover {
+  background: #ffffff;
+}
+
+.btn-quiet {
+  background: #232325;
+  color: #ededed;
+  border-color: var(--line);
+}
+
+.btn-quiet:hover {
+  background: #2a2a2d;
+}
+
+.btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.live-dot {
+  animation: live-dot 1.8s var(--ease) infinite;
+}
+
+@keyframes live-dot {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.4;
+  }
+}
+
+.lamp-flash {
+  animation: lamp-blink 0.7s steps(2, end) 3;
+}
+
+@keyframes lamp-blink {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.2;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .live-dot,
+  .lamp-flash {
+    animation: none;
+  }
+}

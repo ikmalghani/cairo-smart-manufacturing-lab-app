@@ -1,0 +1,27 @@
+# Remote object-detection worker. Default build is CPU.
+#
+#   docker compose -f docker-compose.worker.yml up -d --build
+#
+# GPU workstation (example: CUDA 12.4). Build the image with the CUDA torch
+# index, then add the GPU override file:
+#
+#   docker compose -f docker-compose.worker.yml build --build-arg TORCH_INDEX=https://download.pytorch.org/whl/cu124
+#   docker compose -f docker-compose.worker.yml -f docker-compose.gpu.yml up -d
+#
+# Weights are written to the worker-data volume at /data/models/detector.pt
+# and served from GET /model. Health is GET /health on port 8095.
+
+services:
+  inference-worker:
+    build: .
+    ports:
+      - "8095:8095"
+    volumes:
+      - worker-data:/data
+    environment:
+      DATA_DIR: /data
+      MODEL_PATH: /data/models/detector.pt
+    restart: unless-stopped
+
+volumes:
+  worker-data:
