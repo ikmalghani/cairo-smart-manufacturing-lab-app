@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import io
 import json
 import os
@@ -11,7 +12,18 @@ import time
 import zipfile
 from pathlib import Path
 
+import httpx
+
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def _load_module(name: str, path: Path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Cannot load {path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def check(name: str, cond: bool, detail: str = "") -> None:
@@ -38,10 +50,17 @@ def verify_web() -> None:
         check(
             "pi missing",
             status["pi_online"] is False
-            and status["pi_error"] == "Pi agent not found at http://10.20.21.18:8090"
+            and "10.20.21.18:8090" in status["pi_error"]
+            and status["pi_error_kind"] in ("timeout", "refused", "unreachable", "auth")
+            and status["config_sync"]["state"] == "unknown"
             and status["stacklight"]["available"] is False
             and status["telemetry"] is None,
+            str(status.get("pi_error")),
         )
+        kind, message = web.classify_pi_failure(httpx.ConnectError("[Errno 111] Connection refused"), "http://10.20.21.18:8090")
+        check("refused reason", kind == "refused" and message == "Connection refused at http://10.20.21.18:8090")
+        kind, message = web.classify_pi_failure(httpx.ReadTimeout("timed out"), "http://10.20.21.18:8090")
+        check("timeout reason", kind == "timeout" and message.startswith("Timed out connecting to "))
 
         created = client.post("/api/skus", json={"sku": "UTM-TEST-1", "name": "Test mailer", "barcode": "9551003999999", "uom": "EA"})
         check("sku create", created.status_code == 200, created.text)
@@ -67,16 +86,16 @@ def verify_web() -> None:
         check("stacklight needs pi", lamps.status_code == 503 and "Pi agent not found" in lamps.json()["detail"])
 
         tele = client.get("/api/telemetry").json()
-        check("telemetry empty", tele["current"] is None and tele["history"] == [] and "Pi agent not found" in tele["error"])
+        check("telemetry empty", tele["current"] is None and tele["history"] == [] and "10.20.21.18:8090" in tele["error"])
 
         shot = client.get("/api/camera/snapshot")
-        check("snapshot missing", shot.status_code == 503 and "Pi agent not found" in shot.json()["detail"])
+        check("snapshot missing", shot.status_code == 503 and "10.20.21.18:8090" in shot.json()["detail"], shot.text)
 
         boxes = client.get("/api/detections").json()
         check("detections empty", boxes["detections"] == [])
 
         sample = client.post("/api/capture", json={"sku_id": sku_id})
-        check("capture missing", sample.status_code == 503 and "Pi agent not found" in sample.json()["detail"])
+        check("capture missing", sample.status_code == 503 and "10.20.21.18:8090" in sample.json()["detail"], sample.text)
 
         train = client.post("/api/train")
         check("train needs frames", train.status_code == 400)
@@ -109,7 +128,11 @@ def verify_web() -> None:
         check("settings hidden", again["mqtt_password_set"] is True and "mqtt_password" not in again)
 
         pi = client.post("/api/connect/test-pi", json={"pi_host": "10.20.21.18", "pi_port": 8090}).json()
-        check("test pi", pi["ok"] is False and pi["detail"] == "Pi agent not found at http://10.20.21.18:8090")
+        check(
+            "test pi",
+            pi["ok"] is False and "10.20.21.18:8090" in pi["detail"] and pi["error_kind"] in ("timeout", "refused", "unreachable", "auth"),
+            str(pi),
+        )
         broker = client.post(
             "/api/connect/test-broker",
             json={"mqtt_host": "10.20.21.15", "mqtt_port": 1883, "mqtt_username": "asm-service", "use_stored_password": True},
@@ -126,6 +149,34 @@ def verify_web() -> None:
         check("sku delete", removed.status_code == 200)
         gone = client.get("/api/samples", params={"sku_id": sku_id}).json()["samples"]
         check("samples cascaded", gone == [])
+
+        import configsync
+
+        pi_sync = _load_module("pi_configsync", ROOT / "pi-agent" / "app" / "configsync.py")
+        sample = web._config_payload(web.db.get_settings())
+        sample["mqtt_password"] = "station-secret"
+        web_fp = configsync.fingerprint(sample)
+        pi_fp = pi_sync.fingerprint(sample)
+        check("hash agrees", web_fp["hash"] == pi_fp["hash"] and web_fp["sections"] == pi_fp["sections"])
+        before = configsync.fingerprint(web._config_payload(web.db.get_settings()))
+        web.db.get_conn().execute(
+            "INSERT INTO skus (sku, name, barcode, uom, model_status, created_at, updated_at) VALUES ('UTM-PUSH-1', 'Push mailer', '9551003888881', 'EA', 'untrained', ?, ?)",
+            (web.iso_now(), web.iso_now()),
+        )
+        web.db.get_conn().commit()
+        changed = web._config_payload(web.db.get_settings())
+        diff = configsync.compare_push(changed, before["hash"], before["sections"], "2026-12-14T08:00:00+00:00")
+        check(
+            "sku not pushed",
+            diff["state"] == "not_pushed" and diff["differs"] == ["SKU list changed"] and diff["detail"] == "Not pushed: changes since 2026-12-14T08:00:00+00:00",
+            str(diff),
+        )
+        check("diff hides password", "station-secret" not in json.dumps(diff) and "mqtt_password" not in diff)
+        current = configsync.fingerprint(changed)
+        fresh = configsync.compare_push(changed, current["hash"], current["sections"], "2026-12-14T08:00:00+00:00")
+        check("up to date", fresh["state"] == "up_to_date" and fresh["detail"] == "Up to date (pushed 2026-12-14T08:00:00+00:00)")
+        lost = configsync.compare_push(changed, None, {}, None)
+        check("config lost", lost["state"] == "not_pushed" and lost["detail"] == "Not pushed: Pi config was lost" and lost["differs"] == ["Pi has no saved config"])
 
 
 def verify_pi() -> None:
@@ -190,6 +241,45 @@ def verify_pi() -> None:
         )
         trials = client.get("/api/responder/trials").json()["trials"]
         check("pi trials", trials == [])
+
+        from app.configsync import fingerprint
+        from app.main import CONFIG_PATH, reload_config
+
+        payload = {
+            "mqtt_host": "10.20.21.15",
+            "mqtt_port": 1883,
+            "mqtt_username": "asm-service",
+            "mqtt_password": "station-secret",
+            "identify_delay": 2.0,
+            "topic_identify": "ASM/wms/barcode/identify",
+            "topic_ack": "ASM/wms/barcode/identify/ack",
+            "topic_master": "WMS/asm/master/barcode",
+            "topic_control": "WMS/vision/identify/control",
+            "topic_status": "WMS/vision/identify/status",
+            "trainserver_url": "http://10.20.21.15:7861",
+            "inference_mode": "local",
+            "inference_url": "http://10.20.21.15:8095",
+            "inference_model": "/opt/vision-identify/models/detector.pt",
+            "inference_model_name": "detector",
+            "inference_conf": 0.4,
+            "inference_timeout_ms": 2500,
+            "inference_fallback": True,
+            "barcodes": [{"sku": "UTM-PUSH-1", "uom": "EA", "barcode": "9551003888881", "qtyPerUom": 1}],
+        }
+        posted = client.post("/api/config", json=payload)
+        body = posted.json()
+        expect = fingerprint(payload)
+        check("pi stored hash", posted.status_code == 200 and body["config_hash"] == expect["hash"], posted.text)
+        check("push hides password", "station-secret" not in posted.text and "mqtt_password" not in body)
+        caps = client.get("/api/capabilities").json()
+        check("pi reports hash", caps["config_hash"] == expect["hash"] and caps["config_sections"]["barcodes"] == expect["sections"]["barcodes"])
+        check("capabilities hide password", "station-secret" not in json.dumps(caps) and "mqtt_password" not in caps)
+        stored = client.get("/api/config").json()
+        check("config read hides password", stored["mqtt_password_set"] is True and "station-secret" not in json.dumps(stored) and "mqtt_password" not in stored)
+        CONFIG_PATH.unlink()
+        reload_config()
+        lost = client.get("/api/capabilities").json()
+        check("pi config lost", lost["config_hash"] is None and lost["config_received_at"] is None)
 
 
 def _wait_job(client, job_id: str) -> dict:

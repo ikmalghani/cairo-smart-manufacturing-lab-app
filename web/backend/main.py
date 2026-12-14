@@ -21,6 +21,7 @@ from fastapi.responses import FileResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 
 import db
+from configsync import compare_push
 
 app = FastAPI(title="UTM station", version="1.0.0")
 app.add_middleware(
@@ -35,7 +36,7 @@ if not STATIC_DIR:
     candidate = Path(__file__).resolve().parent.parent / "frontend" / "dist"
     STATIC_DIR = candidate if candidate.exists() else Path()
 
-_probe_cache = {"at": 0.0, "url": "", "caps": None, "error": None}
+_probe_cache = {"at": 0.0, "url": "", "caps": None, "error": None, "kind": None, "last_seen": None}
 _infer_cache = {"at": 0.0, "url": "", "error": None}
 _detections: list[dict] = []
 
@@ -238,32 +239,44 @@ def _remember_telemetry(reading: dict | None) -> None:
     conn.commit()
 
 
+def classify_pi_failure(exc: Exception, url: str) -> tuple[str, str]:
+    if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 401:
+        return "auth", f"Pi agent at {url} rejected the API token"
+    if isinstance(exc, httpx.TimeoutException):
+        return "timeout", f"Timed out connecting to {url}"
+    if isinstance(exc, httpx.ConnectError):
+        text = str(exc).lower()
+        if "refused" in text or "errno 111" in text:
+            return "refused", f"Connection refused at {url}"
+    return "unreachable", f"Pi agent not found at {url}"
+
+
 def probe_pi(settings: dict, force: bool = False) -> tuple[dict | None, str | None]:
     url = pi_base(settings)
     now = time.monotonic()
     if not force and _probe_cache["url"] == url and now - _probe_cache["at"] < 1.5:
         return _probe_cache["caps"], _probe_cache["error"]
     message = pi_unreachable(settings)
+    kind = "unreachable"
     caps = None
     try:
         response = httpx.get(f"{url}/api/capabilities", headers=pi_headers(settings), timeout=2.5)
         if response.status_code == 401:
+            kind = "auth"
             message = f"Pi agent at {url} rejected the API token"
         else:
             response.raise_for_status()
             caps = response.json()
             _remember_telemetry(caps.get("telemetry"))
             message = None
-    except httpx.HTTPStatusError as exc:
-        if exc.response.status_code == 401:
-            message = f"Pi agent at {url} rejected the API token"
-        else:
-            message = pi_unreachable(settings)
+            kind = None
+    except Exception as exc:  # noqa: BLE001
         caps = None
-    except Exception:
-        caps = None
-        message = pi_unreachable(settings)
-    _probe_cache.update(at=now, url=url, caps=caps, error=message)
+        kind, message = classify_pi_failure(exc, url)
+    update = {"at": now, "url": url, "caps": caps, "error": message, "kind": kind}
+    if message is None:
+        update["last_seen"] = iso_now()
+    _probe_cache.update(update)
     return caps, message
 
 
@@ -594,6 +607,12 @@ def status() -> dict:
         mqtt_error = None
         pi_online = False
         current = None
+        config_sync = {
+            "state": "unknown",
+            "pushed_at": None,
+            "differs": [],
+            "detail": "Cannot confirm push state while the Pi agent is not connected",
+        }
     else:
         lamps = caps.get("stacklight") or _empty_lamps(caps.get("stacklight_error") or "Stacklight not found")
         if not lamps.get("error") and not lamps.get("available"):
@@ -607,6 +626,12 @@ def status() -> dict:
         if mode in ("ui", "responder") and mode != settings["station_mode"]:
             settings = db.update_settings({"station_mode": mode})
         current = None if dht_error or point is None else {"temp_c": point["temp_c"], "humidity": point["humidity"], "ts": point["ts"]}
+        config_sync = compare_push(
+            _config_payload(settings),
+            caps.get("config_hash"),
+            caps.get("config_sections") if isinstance(caps.get("config_sections"), dict) else {},
+            caps.get("config_received_at"),
+        )
     return {
         "station_mode": settings["station_mode"],
         "stacklight": lamps,
@@ -616,6 +641,9 @@ def status() -> dict:
         "pi_url": pi_base(settings),
         "pi_online": pi_online,
         "pi_error": err,
+        "pi_error_kind": _probe_cache.get("kind"),
+        "pi_last_seen": _probe_cache.get("last_seen"),
+        "config_sync": config_sync,
         "camera_error": camera_error,
         "dht_error": dht_error,
         "mqtt_connected": mqtt_connected,
@@ -1267,14 +1295,13 @@ def test_pi(body: ConnectIn) -> dict:
         response.raise_for_status()
         caps = response.json()
     except Exception as exc:  # noqa: BLE001
-        detail = f"Pi agent not found at {url}"
-        if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 401:
-            detail = f"Pi agent at {url} rejected the API token"
+        kind, detail = classify_pi_failure(exc, url)
         return {
             "ok": False,
             "host": merged["pi_host"],
             "port": merged["pi_port"],
             "detail": detail,
+            "error_kind": kind,
             "error": str(exc),
         }
     return {

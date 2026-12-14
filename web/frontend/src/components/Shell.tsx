@@ -1,6 +1,6 @@
 import { Cable, Cpu, Crosshair, Database, Video } from "lucide-react";
 import { useEffect, useState } from "react";
-import { NavLink, Outlet } from "react-router-dom";
+import { Link, NavLink, Outlet } from "react-router-dom";
 import { getStatus } from "../api";
 import type { Status } from "../types";
 
@@ -90,10 +90,21 @@ export function Shell() {
             {temp} °C
           </span>
           <span className="num hidden text-secondary sm:inline">{hum} %RH</span>
-          <span className="ml-auto flex items-center gap-3">
-            {status?.mqtt_error ? <span className="hidden text-[13px] text-secondary lg:inline">{status.mqtt_error}</span> : null}
-            <span className="num text-muted">{clock(now)}</span>
-          </span>
+          <Link to="/connect" className="ml-auto hidden min-w-0 items-center gap-3 text-[13px] text-secondary md:flex">
+            <span
+              className="h-2 w-2 shrink-0 rounded-full"
+              style={{ background: status?.pi_online ? "#4cc38a" : "#e5484d" }}
+            />
+            <span>{status?.pi_online ? "Pi connected" : "Pi not connected"}</span>
+            <span className="text-muted">
+              {status?.config_sync?.state === "up_to_date"
+                ? "Config up to date"
+                : status?.config_sync?.state === "not_pushed"
+                  ? "Not pushed"
+                  : "Push state unknown"}
+            </span>
+          </Link>
+          <span className="num text-muted md:ml-0 ml-auto">{clock(now)}</span>
         </header>
         {error ? (
           <div role="alert" className="border-b border-[rgba(237,237,237,0.08)] px-6 py-2 text-[13px] text-secondary">

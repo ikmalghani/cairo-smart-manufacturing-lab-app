@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import threading
+from datetime import datetime, timezone
 from pathlib import Path
 
 from fastapi import FastAPI, File, Form, Header, HTTPException, UploadFile
@@ -13,6 +14,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel
 
+from .configsync import fingerprint
 from .dht import DHT11
 from .grabber import FrameGrabber
 from .infer import detect
@@ -33,12 +35,62 @@ _train_jobs: dict[str, dict] = {}
 _train_lock = threading.Lock()
 
 
-def _load_config() -> None:
-    if CONFIG_PATH.is_file():
-        try:
-            responder.update_config(json.loads(CONFIG_PATH.read_text()))
-        except json.JSONDecodeError:
-            pass
+_receipt = {"hash": None, "sections": {}, "received_at": None}
+
+
+def _write_config() -> None:
+    stored = dict(responder.config)
+    stored["config_hash"] = _receipt["hash"]
+    stored["config_sections"] = _receipt["sections"]
+    stored["config_received_at"] = _receipt["received_at"]
+    CONFIG_PATH.write_text(json.dumps(stored))
+    try:
+        CONFIG_PATH.chmod(0o600)
+    except OSError:
+        pass
+
+
+def reload_config() -> None:
+    """Load the last pushed config. A missing file means the Pi lost it."""
+    global _receipt
+    if not CONFIG_PATH.is_file():
+        _receipt = {"hash": None, "sections": {}, "received_at": None}
+        return
+    try:
+        data = json.loads(CONFIG_PATH.read_text())
+    except json.JSONDecodeError:
+        _receipt = {"hash": None, "sections": {}, "received_at": None}
+        return
+    if not isinstance(data, dict):
+        _receipt = {"hash": None, "sections": {}, "received_at": None}
+        return
+    responder.update_config(data)
+    saved_hash = data.get("config_hash")
+    sections = data.get("config_sections")
+    if isinstance(saved_hash, str) and saved_hash and isinstance(sections, dict):
+        _receipt = {
+            "hash": saved_hash,
+            "sections": {str(key): str(value) for key, value in sections.items()},
+            "received_at": data.get("config_received_at"),
+        }
+        return
+    digest = fingerprint(data)
+    received_at = datetime_from_file()
+    _receipt = {"hash": digest["hash"], "sections": digest["sections"], "received_at": received_at}
+    _write_config()
+
+
+def datetime_from_file() -> str:
+    stamp = datetime.fromtimestamp(CONFIG_PATH.stat().st_mtime, timezone.utc)
+    return stamp.isoformat(timespec="seconds")
+
+
+def config_report() -> dict:
+    return {
+        "config_hash": _receipt["hash"],
+        "config_sections": dict(_receipt["sections"]),
+        "config_received_at": _receipt["received_at"],
+    }
 
 
 def _auth(authorization: str | None) -> None:
@@ -63,7 +115,7 @@ class LampIn(BaseModel):
 @app.on_event("startup")
 def startup() -> None:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
-    _load_config()
+    reload_config()
     grabber.start()
     responder.start()
     if stack.available:
@@ -133,6 +185,7 @@ def capabilities(authorization: str | None = Header(default=None)) -> dict:
         "mqtt_connected": responder.connected,
         "mqtt_error": None if responder.connected else "MQTT broker not reachable",
         "releases": grabber.releases,
+        **config_report(),
     }
 
 
@@ -234,6 +287,15 @@ def trials(limit: int = 20, authorization: str | None = Header(default=None)) ->
     return {"trials": list(responder.trials)[:limit]}
 
 
+@app.get("/api/config")
+def read_config(authorization: str | None = Header(default=None)) -> dict:
+    _auth(authorization)
+    public = {key: value for key, value in responder.config.items() if key not in ("mqtt_password", "api_token")}
+    public["mqtt_password_set"] = bool(responder.config.get("mqtt_password"))
+    public.update(config_report())
+    return public
+
+
 @app.post("/api/config")
 def push_config(body: dict, authorization: str | None = Header(default=None)) -> dict:
     _auth(authorization)
@@ -242,13 +304,15 @@ def push_config(body: dict, authorization: str | None = Header(default=None)) ->
         mapped["api_token"] = mapped.pop("pi_token")
     responder.update_config(mapped)
     DATA_DIR.mkdir(parents=True, exist_ok=True)
-    stored = dict(responder.config)
-    CONFIG_PATH.write_text(json.dumps(stored))
-    try:
-        CONFIG_PATH.chmod(0o600)
-    except OSError:
-        pass
-    return {"ok": True}
+    digest = fingerprint(body)
+    global _receipt
+    _receipt = {
+        "hash": digest["hash"],
+        "sections": digest["sections"],
+        "received_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    }
+    _write_config()
+    return {"ok": True, "config_hash": _receipt["hash"], "config_received_at": _receipt["received_at"]}
 
 
 @app.post("/api/master/sync")

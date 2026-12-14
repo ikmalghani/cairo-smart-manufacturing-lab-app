@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { useOutletContext } from "react-router-dom";
+import { Link, useOutletContext } from "react-router-dom";
 import { ApiError, createSku, deleteSku, exportSkus, importSkus, listSkus, syncSkus, updateSku } from "../api";
 import type { OutletContext } from "../components/Shell";
 import { Button, Field, ModelStatus, Notice, SelectInput, TextInput } from "../components/ui";
@@ -143,6 +143,19 @@ export function SkuPage() {
           Add product
         </Button>
       </div>
+      {status?.config_sync?.state === "not_pushed" &&
+      (status.config_sync.differs.includes("SKU list changed") ||
+        status.config_sync.differs.includes("Pi has no saved config")) ? (
+        <div className="flex flex-wrap items-center gap-3 rounded-[8px] border border-[rgba(237,237,237,0.08)] bg-card px-4 py-3">
+          <p className="text-[13px] text-secondary">
+            {status.config_sync.detail}
+            {status.config_sync.differs.length ? `. ${status.config_sync.differs.join(". ")}` : ""}
+          </p>
+          <Link to="/connect" className="text-[13px] text-ink">
+            Push config
+          </Link>
+        </div>
+      ) : null}
       {notice ? <Notice tone="ok">{notice}</Notice> : null}
       {error ? <Notice tone="err">{error}</Notice> : null}
       <div className="panel min-h-0 flex-1 overflow-auto">

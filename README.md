@@ -34,7 +34,7 @@ Until the Pi agent answers, the status bar reads **Pi agent not found at http://
 - **Capture & train** picks or creates a SKU, snaps a frame from the Pi camera, marks it with two clicks, and starts YOLOv8n training. Snap stays disabled until `/dev/video0` is open. Real NOREAD requests still arrive on the broker; the console does not invent them.
 - **SKU database** is the barcode catalog: search, add, edit, delete, JSON import and export, and **Sync with Pi / WMS master**. The sync body is `{id, syncType, barcodes:[{sku, uom, barcode, qtyPerUom}]}`.
 - **Inference** selects local weights on the Pi (`/opt/vision-identify/models/detector.pt`) or a remote worker URL. Confidence defaults to `0.40`. Timeout defaults to `2500` ms so the call stays inside the WMS 5 second NOREAD window. Fallback to the Pi is on by default. **Test connection and benchmark** reports device, model, and round-trip latency.
-- **Connect** stores the Pi agent (`10.20.21.18:8090`) and the WMS broker (`10.20.21.15:1883`, user `asm-service`). The password field starts empty.
+- **Connect** stores the Pi agent (`10.20.21.18:8090`) and the WMS broker (`10.20.21.15:1883`, user `asm-service`). The password field starts empty. The page polls the agent and shows connected or not connected, the URL, the last-seen time, and the failure reason (timed out, connection refused, or rejected token). The Pi's own MQTT session is shown separately. Push state compares a hash of the console payload (broker, topics, identify delay, inference settings, and the SKU list) with the hash the Pi stored from the last `POST /api/config`. It reads **Up to date (pushed …)** or **Not pushed: changes since …**, and **Not pushed: Pi config was lost** if the agent has no saved file. SKU edits do not push by themselves and do not publish the WMS master topic; the SKU page links to Connect. The MQTT password is never returned by the API.
 
 ### Develop without Docker
 
@@ -208,11 +208,12 @@ docker compose up -d --build
 
 The LAN is treated as trusted: the console reaches the Pi and the broker over the addresses you save. Leave the Pi API token empty only on a network you control, or set a token on Connect and push it.
 
-Redeploy the Pi agent after pulling this change:
+Redeploy the Pi agent after pulling this change. Build the image without the vision wheels, then start that image:
 
 ```bash
 cd pi-agent
-docker compose -f docker-compose.pi.yml up -d --build
+docker compose -f docker-compose.pi.yml build --build-arg INSTALL_VISION=0
+docker compose -f docker-compose.pi.yml up -d
 ```
 
 Redeploy the console from the repository root:

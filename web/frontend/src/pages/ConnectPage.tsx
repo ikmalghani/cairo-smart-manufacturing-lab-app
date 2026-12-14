@@ -1,5 +1,7 @@
 import { useEffect, useState } from "react";
+import { useOutletContext } from "react-router-dom";
 import { getSettings, pushConfig, saveSettings, testBroker, testPi } from "../api";
+import type { OutletContext } from "../components/Shell";
 import { Button, Field, Notice, TextInput } from "../components/ui";
 import type { BrokerTest, PiTest, Settings } from "../types";
 
@@ -44,6 +46,7 @@ function fromSettings(settings: Settings): Form {
 }
 
 export function ConnectPage() {
+  const { status } = useOutletContext<OutletContext>();
   const [form, setForm] = useState<Form | null>(null);
   const [piResult, setPiResult] = useState<PiTest | null>(null);
   const [brokerResult, setBrokerResult] = useState<BrokerTest | null>(null);
@@ -140,8 +143,41 @@ export function ConnectPage() {
 
   const caps = piResult?.capabilities;
 
+  const sync = status?.config_sync;
+  const mqttLabel = !status?.pi_online
+    ? "Pi MQTT broker is unknown while the agent is not connected"
+    : status.mqtt_connected
+      ? "Pi MQTT broker is connected"
+      : "Pi MQTT broker is not connected";
+
   return (
     <div className="flex h-full min-h-[640px] flex-col gap-4">
+      <section className="panel grid gap-4 p-5 md:grid-cols-2">
+        <div className="flex flex-col gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <span
+              className="h-2 w-2 rounded-full"
+              style={{ background: status?.pi_online ? "#4cc38a" : "#e5484d" }}
+            />
+            <span className="font-medium">{status?.pi_online ? "Connected" : "Not connected"}</span>
+          </div>
+          <p className="num text-[13px] text-secondary">{status?.pi_url ?? "Pi URL unknown"}</p>
+          <p className="num text-[12px] text-muted">Last seen {status?.pi_last_seen ?? "—"}</p>
+          {!status?.pi_online && status?.pi_error ? <Notice tone="err">{status.pi_error}</Notice> : null}
+          <p className="text-[13px] text-secondary">{mqttLabel}</p>
+        </div>
+        <div className="flex flex-col gap-2">
+          <h2 className="font-medium">Push state</h2>
+          <p className="text-[13px] text-secondary">{sync?.detail ?? "Push state unknown"}</p>
+          {sync?.differs?.length ? (
+            <ul className="list-disc pl-4 text-[13px] text-secondary">
+              {sync.differs.map((item) => (
+                <li key={item}>{item}</li>
+              ))}
+            </ul>
+          ) : null}
+        </div>
+      </section>
       <div className="grid grid-cols-1 gap-4 xl:grid-cols-[minmax(0,1.15fr)_minmax(0,0.95fr)]">
         <section className="panel flex flex-col gap-4 p-5">
           <div>

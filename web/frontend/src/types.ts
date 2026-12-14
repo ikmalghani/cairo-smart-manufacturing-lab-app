@@ -27,6 +27,14 @@ export type Status = {
   pi_url: string;
   pi_online: boolean;
   pi_error: string | null;
+  pi_error_kind: "timeout" | "refused" | "auth" | "unreachable" | null;
+  pi_last_seen: string | null;
+  config_sync: {
+    state: "up_to_date" | "not_pushed" | "unknown";
+    pushed_at: string | null;
+    differs: string[];
+    detail: string;
+  };
   camera_error: string | null;
   dht_error: string | null;
   mqtt_connected: boolean;
