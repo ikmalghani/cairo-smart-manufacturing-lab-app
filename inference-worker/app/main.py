@@ -152,7 +152,7 @@ def _train(job_id: str, raw: bytes) -> None:
         names = {index: name for index, name in enumerate(classes)}
         yaml_path = work / "data.yaml"
         yaml_path.write_text(
-            "path: .\ntrain: images\nval: images\nnames:\n" + "".join(f"  {i}: {name}\n" for i, name in names.items())
+            f"path: {work.resolve()}\ntrain: images\nval: images\nnames:\n" + "".join(f"  {i}: {name}\n" for i, name in names.items())
         )
         model = YOLO("yolov8n.pt")
 
