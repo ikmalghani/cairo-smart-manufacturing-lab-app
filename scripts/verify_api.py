@@ -31,6 +31,8 @@ def verify_web() -> None:
     with TestClient(web.app) as client:
         health = client.get("/api/health")
         check("health", health.status_code == 200 and health.json()["ok"])
+        models = client.get("/api/models")
+        check("models need worker", models.status_code == 503 and models.json()["detail"] == "Inference worker not found")
 
         status = client.get("/api/status").json()
         check(
@@ -190,16 +192,39 @@ def verify_pi() -> None:
         check("pi trials", trials == [])
 
 
+def _wait_job(client, job_id: str) -> dict:
+    deadline = time.time() + 6
+    state: dict = {}
+    while time.time() < deadline:
+        state = client.get("/train/status", params={"job_id": job_id}).json()
+        if state["status"] in ("done", "failed"):
+            return state
+        time.sleep(0.2)
+    return state
+
+
 def verify_worker() -> None:
-    os.environ["DATA_DIR"] = tempfile.mkdtemp(prefix="utm-worker-")
-    os.environ["MODEL_PATH"] = str(Path(os.environ["DATA_DIR"]) / "models" / "detector.pt")
+    data = Path(tempfile.mkdtemp(prefix="utm-worker-"))
+    os.environ["DATA_DIR"] = str(data)
+    os.environ["MODEL_PATH"] = str(data / "models" / "detector.pt")
     sys.path.insert(0, str(ROOT / "inference-worker"))
     from fastapi.testclient import TestClient
     from PIL import Image
+    from app.catalog import ModelGuard, import_exists, publish_trained, refuse_imported
     from app.main import app
 
     buf = io.BytesIO()
     Image.new("RGB", (64, 64), (20, 20, 21)).save(buf, format="JPEG")
+    archive = io.BytesIO()
+    with zipfile.ZipFile(archive, "w") as zf:
+        zf.writestr("classes.json", json.dumps(["UTM-MAIL-300"]))
+        zf.writestr("images/1.jpg", buf.getvalue())
+        zf.writestr("labels/1.txt", "0 0.5 0.5 0.2 0.2\n")
+    dataset = archive.getvalue()
+
+    def train(client, name: str):
+        return client.post("/train", files={"dataset": ("d.zip", dataset, "application/zip")}, data={"model_name": name})
+
     with TestClient(app) as client:
         health = client.get("/health").json()
         check("worker health", health["status"] == "ok" and "device" in health and health["model_loaded"] is False)
@@ -208,23 +233,89 @@ def verify_worker() -> None:
             "worker detect",
             detected["detections"] == [] and "latency_ms" in detected and detected["model_loaded"] is False,
         )
-        archive = io.BytesIO()
-        with zipfile.ZipFile(archive, "w") as zf:
-            zf.writestr("classes.json", json.dumps(["UTM-MAIL-300"]))
-            zf.writestr("images/1.jpg", buf.getvalue())
-            zf.writestr("labels/1.txt", "0 0.5 0.5 0.2 0.2\n")
-        queued = client.post("/train", files={"dataset": ("d.zip", archive.getvalue(), "application/zip")}).json()
-        check("worker train queued", queued["status"] == "queued")
-        deadline = time.time() + 6
-        state = {}
-        while time.time() < deadline:
-            state = client.get("/train/status", params={"job_id": queued["job_id"]}).json()
-            if state["status"] in ("done", "failed"):
-                break
-            time.sleep(0.2)
-        check("worker train", state["status"] == "failed" and "Ultralytics is not installed" in state.get("log", ""), state.get("log", "")[-200:])
         missing = client.get("/model")
         check("worker model absent", missing.status_code == 404)
+
+        models_dir = data / "models"
+        models_dir.mkdir(parents=True, exist_ok=True)
+        detector = models_dir / "detector.pt"
+        original = b"production-weights"
+        detector.write_bytes(original)
+        listed = client.get("/models").json()
+        found = {row["name"]: row for row in listed["models"]}
+        check(
+            "detector imported",
+            found["detector"]["origin"] == "imported" and found["detector"]["active"] is True and listed["active"] == "detector",
+            str(listed),
+        )
+
+        refused = train(client, "detector")
+        check("refuse imported", refused.status_code == 409 and refused.json()["detail"] == refuse_imported("detector"), refused.text)
+        check("detector untouched", detector.read_bytes() == original)
+
+        created = train(client, "app-trained")
+        check("create model", created.status_code == 200 and created.json()["status"] == "queued" and created.json()["model_name"] == "app-trained")
+        created_state = _wait_job(client, created.json()["job_id"])
+        check(
+            "create did not write weights",
+            created_state["status"] == "failed" and not (models_dir / "app-trained.pt").exists(),
+            created_state.get("log", "")[-200:],
+        )
+        check("detector still untouched", detector.read_bytes() == original)
+
+        trained = models_dir / "station.pt"
+        trained.write_bytes(b"trained-weights")
+        (models_dir / "catalog.json").write_text(
+            json.dumps(
+                {
+                    "active": "detector",
+                    "models": {"detector": {"origin": "imported"}, "station": {"origin": "trained"}},
+                }
+            )
+        )
+        overwrite = train(client, "station")
+        check("overwrite trained", overwrite.status_code == 200 and overwrite.json()["status"] == "queued", overwrite.text)
+        overwrite_state = _wait_job(client, overwrite.json()["job_id"])
+        check(
+            "overwrite waits for real weights",
+            overwrite_state["status"] == "failed" and trained.read_bytes() == b"trained-weights",
+            overwrite_state.get("log", "")[-200:],
+        )
+        standin = models_dir / "best-standin.pt"
+        standin.write_bytes(b"new-trained-weights")
+        publish_trained("station", standin)
+        check("trained file replaced", trained.read_bytes() == b"new-trained-weights")
+        try:
+            publish_trained("detector", standin)
+            raise SystemExit("imported overwrite was allowed")
+        except ModelGuard as exc:
+            check("publish refuses imported", exc.status == 409 and exc.detail == refuse_imported("detector"))
+        check("detector after publish", detector.read_bytes() == original)
+
+        collision = client.post(
+            "/models/import",
+            files={"file": ("other.pt", b"replacement", "application/octet-stream")},
+            data={"name": "detector"},
+        )
+        check("upload collision", collision.status_code == 409 and collision.json()["detail"] == import_exists("detector"), collision.text)
+        check("import left detector", detector.read_bytes() == original)
+
+        imported = client.post(
+            "/models/import",
+            files={"file": ("line-b.pt", b"line-b-weights", "application/octet-stream")},
+            data={"name": "line-b"},
+        )
+        check("upload new", imported.status_code == 200 and imported.json()["origin"] == "imported" and imported.json()["name"] == "line-b")
+        chosen = client.post("/models/active", json={"name": "line-b"})
+        check("activate", chosen.status_code == 200 and chosen.json()["active"] is True)
+        health = client.get("/health").json()
+        check(
+            "active path",
+            health["model_name"] == "line-b" and health["model_path"].endswith("line-b.pt") and health["model_loaded"] is False,
+            str(health),
+        )
+        again = {row["name"]: row for row in client.get("/models").json()["models"]}
+        check("detector remains imported", again["detector"]["origin"] == "imported" and again["detector"]["active"] is False)
 
 
 if __name__ == "__main__":

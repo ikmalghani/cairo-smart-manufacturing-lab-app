@@ -138,15 +138,45 @@ docker compose -f docker-compose.worker.yml -f docker-compose.gpu.yml up -d
 
 The CUDA wheel is installed after Ultralytics so it replaces the CPU torch package. `GET /health` then reports `CUDA: <gpu name>`.
 
+Weights are files in the worker volume at `/data/models/<name>.pt`. `catalog.json` next to them records each name as `trained` (written by a training job from this app) or `imported` (uploaded from the Inference page, or any `.pt` already in that directory that this app did not record). On first start, an existing `/data/models/detector.pt` is registered as imported model `detector` and stays the active model until you choose another. The app never deletes an imported file and will not overwrite it. Training to an imported name is refused before the job starts. Training to a new name creates it. Training to a name that is already `trained` replaces that file only.
+
+The Inference page lists name, origin, size, modified time, and classes when the weights can be loaded. **Use this model** selects the file `/detect` and `/health` load, and that choice is stored in the catalog. **Import** uploads a `.pt`. If the name is taken, the worker rejects it and the page shows the reason. The old free-text model name is gone. **Weights file on the Raspberry Pi** is shown only for local detection and is the path on the Pi, not a worker catalog entry.
+
+Capture & train asks for a **Target model**. The default is `app-trained`, not `detector`, so the imported production file is left alone. If you type an imported name, the button stays disabled and the page says to choose a different name.
+
 | Method | Role |
 | --- | --- |
-| `GET /health` | `{status, device, gpu_name, model_loaded, model_path, classes}` |
-| `POST /detect` | Multipart JPEG or PNG field `frame`, form field `conf`. Returns detections, `latency_ms`, and `device`. |
-| `POST /train` | Zip with `images/`, `labels/`, and `classes.json`. Mosaic and heavy augmentation turn off under 60 images. |
+| `GET /health` | `{status, device, gpu_name, model_loaded, model_path, model_name, classes}` for the active model |
+| `POST /detect` | Multipart JPEG or PNG field `frame`, form field `conf`. Scores the active model. |
+| `GET /models` | `{active, models:[{name, origin, size, modified, classes, active}]}` |
+| `POST /models/active` | JSON `{name}`. Persists the model `/detect` loads. |
+| `POST /models/import` | Multipart `file` plus form `name`. Rejects a name that already exists. |
+| `POST /train` | Zip with `images/`, `labels/`, and `classes.json`, plus form `model_name` (default `app-trained`). Refuses an imported target before training starts. Mosaic and heavy augmentation turn off under 60 images. |
 | `GET /train/status` | Latest job, or `?job_id=` |
-| `GET /model` | Current `detector.pt` |
+| `GET /model` | The active weights file |
 
 Point the console's remote URL at `http://<worker>:8095`.
+
+Redeploy the worker after pulling this change. The volume already holding `detector.pt` is kept:
+
+```bash
+cd inference-worker
+docker compose -f docker-compose.worker.yml build --build-arg TORCH_INDEX=https://download.pytorch.org/whl/cu124
+docker compose -f docker-compose.worker.yml -f docker-compose.gpu.yml up -d
+```
+
+CPU-only machines omit the GPU overlay and the CUDA build arg:
+
+```bash
+cd inference-worker
+docker compose -f docker-compose.worker.yml up -d --build
+```
+
+Redeploy the console from the repository root:
+
+```bash
+docker compose up -d --build
+```
 
 ## Defaults
 
@@ -159,7 +189,8 @@ Point the console's remote URL at `http://<worker>:8095`.
 | Broker user | `asm-service` |
 | Broker password | empty until entered |
 | Identify delay | `2.0` s |
-| Local weights | `/opt/vision-identify/models/detector.pt` |
+| Local weights on the Pi | `/opt/vision-identify/models/detector.pt` |
+| Default trained model name | `app-trained` |
 | Confidence | `0.40` |
 | Inference timeout | `2500` ms |
 | Fallback to Pi | on |

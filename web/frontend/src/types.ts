@@ -92,6 +92,15 @@ export type TrainStatus = {
   log: string;
 };
 
+export type WorkerModel = {
+  name: string;
+  origin: "trained" | "imported";
+  size: number;
+  modified: string;
+  classes: string[] | null;
+  active: boolean;
+};
+
 export type Benchmark = {
   ok: boolean;
   path: string;

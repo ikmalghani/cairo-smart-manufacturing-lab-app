@@ -6,6 +6,7 @@ import asyncio
 import io
 import json
 import os
+import re
 import sqlite3
 import threading
 import time
@@ -14,7 +15,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import httpx
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
@@ -383,16 +384,64 @@ def _append_train_log(job_id: int, line: str, progress: float, status: str) -> N
         conn.commit()
 
 
-def _forward_train(job_id: int, settings: dict, blob: bytes) -> None:
-    remote = settings["inference_mode"] == "remote"
-    if remote:
-        url = settings["inference_url"].rstrip("/") + "/train"
-        status_url = settings["inference_url"].rstrip("/") + "/train/status"
-    else:
-        url = pi_base(settings) + "/api/train"
-        status_url = pi_base(settings) + "/api/train/status"
+def _worker_base(settings: dict) -> str:
+    return str(settings.get("inference_url") or "").rstrip("/")
+
+
+def _worker_detail(response: httpx.Response) -> str:
     try:
-        response = httpx.post(url, files={"dataset": ("dataset.zip", blob, "application/zip")}, timeout=30)
+        body = response.json()
+        if isinstance(body, dict) and isinstance(body.get("detail"), str):
+            return body["detail"]
+    except Exception:
+        pass
+    return "Inference worker not found"
+
+
+def _guard_model_name(model_name: str, settings: dict) -> str:
+    name = (model_name or "").strip()
+    if name.lower().endswith(".pt"):
+        name = name[:-3]
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", name):
+        raise HTTPException(400, "Model name must use letters, numbers, hyphens, or underscores")
+    base = _worker_base(settings)
+    if not base:
+        raise HTTPException(503, "Inference worker not found")
+    try:
+        response = httpx.get(base + "/models", timeout=4)
+        response.raise_for_status()
+        payload = response.json()
+    except Exception as exc:
+        raise HTTPException(503, "Inference worker not found") from exc
+    for row in payload.get("models") or []:
+        if row.get("name") == name and row.get("origin") == "imported":
+            raise HTTPException(
+                409,
+                f"{name} is an imported model and will not be overwritten. Choose a different name.",
+            )
+    return name
+
+
+def _forward_train(job_id: int, settings: dict, blob: bytes, model_name: str) -> None:
+    base = _worker_base(settings)
+    url = base + "/train"
+    status_url = base + "/train/status"
+    try:
+        response = httpx.post(
+            url,
+            files={"dataset": ("dataset.zip", blob, "application/zip")},
+            data={"model_name": model_name},
+            timeout=30,
+        )
+        if response.status_code == 409:
+            _append_train_log(job_id, _worker_detail(response), 1, "failed")
+            conn = db.get_conn()
+            conn.execute(
+                "UPDATE skus SET model_status = 'failed', updated_at = ? WHERE model_status = 'training'",
+                (iso_now(),),
+            )
+            conn.commit()
+            return
         response.raise_for_status()
         payload = response.json()
         _append_train_log(job_id, f"Queued on {url} as job {payload.get('job_id', '')}".strip(), 0.1, "running")
@@ -426,7 +475,7 @@ def _forward_train(job_id: int, settings: dict, blob: bytes) -> None:
                 return
         _append_train_log(job_id, "Training status timed out", 1, "failed")
     except httpx.TransportError:
-        detail = "Inference worker not found" if remote else pi_unreachable(settings)
+        detail = "Inference worker not found"
         _append_train_log(job_id, detail, 1, "failed")
         conn = db.get_conn()
         conn.execute(
@@ -974,8 +1023,63 @@ def delete_sample(sample_id: int) -> dict:
     return {"ok": True}
 
 
+class ActiveModelIn(BaseModel):
+    name: str
+
+
+@app.get("/api/models")
+def list_models() -> dict:
+    settings = db.get_settings()
+    base = _worker_base(settings)
+    if not base:
+        raise HTTPException(503, "Inference worker not found")
+    try:
+        response = httpx.get(base + "/models", timeout=4)
+        response.raise_for_status()
+    except Exception as exc:
+        raise HTTPException(503, "Inference worker not found") from exc
+    return response.json()
+
+
+@app.post("/api/models/active")
+def activate_model(body: ActiveModelIn) -> dict:
+    settings = db.get_settings()
+    base = _worker_base(settings)
+    if not base:
+        raise HTTPException(503, "Inference worker not found")
+    try:
+        response = httpx.post(base + "/models/active", json={"name": body.name}, timeout=4)
+    except Exception as exc:
+        raise HTTPException(503, "Inference worker not found") from exc
+    if response.status_code >= 400:
+        raise HTTPException(response.status_code, _worker_detail(response))
+    db.update_settings({"inference_model_name": body.name})
+    return response.json()
+
+
+@app.post("/api/models/import")
+async def import_model(file: UploadFile = File(...), name: str = Form("")) -> dict:
+    settings = db.get_settings()
+    base = _worker_base(settings)
+    if not base:
+        raise HTTPException(503, "Inference worker not found")
+    raw = await file.read()
+    try:
+        response = httpx.post(
+            base + "/models/import",
+            files={"file": (file.filename or "model.pt", raw, "application/octet-stream")},
+            data={"name": name},
+            timeout=60,
+        )
+    except Exception as exc:
+        raise HTTPException(503, "Inference worker not found") from exc
+    if response.status_code >= 400:
+        raise HTTPException(response.status_code, _worker_detail(response))
+    return response.json()
+
+
 @app.post("/api/train")
-def train(sku_id: int | None = None) -> dict:
+def train(model_name: str = "app-trained", sku_id: int | None = None) -> dict:
     samples = _annotated_samples()
     if sku_id is not None:
         owned = [sample for sample in samples if sample["sku_id"] == sku_id]
@@ -984,13 +1088,7 @@ def train(sku_id: int | None = None) -> dict:
     if not samples:
         raise HTTPException(400, "Annotate at least one frame before training")
     settings = db.get_settings()
-    if settings["inference_mode"] == "remote":
-        if inference_error(settings, force=True):
-            raise HTTPException(503, "Inference worker not found")
-    else:
-        _caps, err = probe_pi(settings, force=True)
-        if err:
-            raise HTTPException(503, err)
+    target = _guard_model_name(model_name, settings)
     classes = sorted({sample["sku"] for sample in samples})
     conn = db.get_conn()
     conn.execute(
@@ -1004,8 +1102,8 @@ def train(sku_id: int | None = None) -> dict:
     job_id = int(cur.lastrowid)
     conn.commit()
     blob, classes = _build_dataset_zip(samples)
-    threading.Thread(target=_forward_train, args=(job_id, settings, blob), daemon=True).start()
-    return {"ok": True, "job_id": job_id, "classes": classes, "images": len(samples)}
+    threading.Thread(target=_forward_train, args=(job_id, settings, blob, target), daemon=True).start()
+    return {"ok": True, "job_id": job_id, "classes": classes, "images": len(samples), "model_name": target}
 
 
 @app.get("/api/train/status")

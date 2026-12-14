@@ -8,8 +8,10 @@
 #   docker compose -f docker-compose.worker.yml build --build-arg TORCH_INDEX=https://download.pytorch.org/whl/cu124
 #   docker compose -f docker-compose.worker.yml -f docker-compose.gpu.yml up -d
 #
-# Weights are written to the worker-data volume at /data/models/detector.pt
-# and served from GET /model. Health is GET /health on port 8095.
+# Weights live in the worker-data volume under /data/models/<name>.pt.
+# catalog.json records origin trained or imported. A hand-copied detector.pt
+# is kept as an imported model named detector and is not overwritten.
+# Health is GET /health on port 8095. The active file is GET /model.
 
 services:
   inference-worker:

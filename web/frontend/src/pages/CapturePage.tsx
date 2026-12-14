@@ -6,6 +6,7 @@ import {
   createSku,
   deleteSample,
   listSamples,
+  listModels,
   listSkus,
   saveBBox,
   startTrain,
@@ -13,7 +14,7 @@ import {
 } from "../api";
 import type { OutletContext } from "../components/Shell";
 import { Button, Field, Notice, SelectInput, TextInput } from "../components/ui";
-import type { Sample, Sku, TrainStatus } from "../types";
+import type { Sample, Sku, TrainStatus, WorkerModel } from "../types";
 
 type Point = { x: number; y: number };
 
@@ -26,6 +27,9 @@ export function CapturePage() {
   const [first, setFirst] = useState<Point | null>(null);
   const [hover, setHover] = useState<Point | null>(null);
   const [train, setTrain] = useState<TrainStatus | null>(null);
+  const [modelName, setModelName] = useState("app-trained");
+  const [workerModels, setWorkerModels] = useState<WorkerModel[]>([]);
+  const [workerError, setWorkerError] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -47,6 +51,15 @@ export function CapturePage() {
     setSamples(data.samples);
     setActive((current) => data.samples.find((sample) => sample.id === current?.id) ?? data.samples[0] ?? null);
   }
+
+  useEffect(() => {
+    listModels()
+      .then((data) => {
+        setWorkerModels(data.models);
+        setWorkerError(null);
+      })
+      .catch((err: unknown) => setWorkerError(err instanceof Error ? err.message : "Inference worker not found"));
+  }, []);
 
   useEffect(() => {
     loadSkus().catch((err: unknown) => setError(err instanceof Error ? err.message : "Could not load SKUs"));
@@ -165,7 +178,7 @@ export function CapturePage() {
     setError(null);
     setBusy(true);
     try {
-      await startTrain();
+      await startTrain(modelName.trim() || "app-trained");
       setTrain(await trainStatus());
     } catch (err) {
       setError(err instanceof Error ? err.message : "Training did not start");
@@ -173,6 +186,8 @@ export function CapturePage() {
       setBusy(false);
     }
   }
+
+  const importedClash = workerModels.some((model) => model.name === modelName.trim() && model.origin === "imported");
 
   const previewBox = (() => {
     if (first && hover) {
@@ -286,24 +301,21 @@ export function CapturePage() {
           ))}
         </div>
         <div className="mt-auto flex flex-col gap-3">
-          <p className="text-[13px] text-secondary">Trains one YOLOv8n from every annotated SKU</p>
+          <p className="text-[13px] text-secondary">Trains one YOLOv8n from every annotated SKU into a named worker model</p>
+          <Field label="Target model" hint="Imported weights, including detector, are left unchanged">
+            <TextInput className="num" value={modelName} onChange={(event) => setModelName(event.target.value)} />
+          </Field>
           <Button
             type="button"
             onClick={onTrain}
-            disabled={
-              busy ||
-              train?.status === "running" ||
-              (status?.inference_mode === "remote" ? Boolean(status?.inference_error) : !status?.pi_online)
-            }
+            disabled={busy || train?.status === "running" || Boolean(workerError) || Boolean(importedClash) || !modelName.trim()}
           >
             Train YOLOv8n
           </Button>
-          {status?.inference_mode === "remote" && status.inference_error ? (
-            <p className="text-[13px] text-secondary">{status.inference_error}</p>
+          {importedClash ? (
+            <Notice tone="err">{`${modelName.trim()} is an imported model and will not be overwritten. Choose a different name.`}</Notice>
           ) : null}
-          {status?.inference_mode !== "remote" && status?.pi_error ? (
-            <p className="text-[13px] text-secondary">{status.pi_error}</p>
-          ) : null}
+          {workerError ? <Notice tone="err">{workerError}</Notice> : null}
           <div className="h-1 overflow-hidden rounded-[4px] bg-raised">
             <div className="h-full bg-ink" style={{ width: `${Math.round((train?.progress ?? 0) * 100)}%`, transition: "width 150ms cubic-bezier(0.22, 1, 0.36, 1)" }} />
           </div>

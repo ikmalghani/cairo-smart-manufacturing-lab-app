@@ -9,6 +9,7 @@ import type {
   Status,
   TelemetryPoint,
   TrainStatus,
+  WorkerModel,
 } from "./types";
 
 export class ApiError extends Error {}
@@ -74,10 +75,20 @@ export const captureFrame = (sku_id: number) =>
 export const saveBBox = (id: number, bbox: number[]) =>
   request<Sample>(`/api/samples/${id}`, { method: "PUT", body: JSON.stringify({ bbox }) });
 export const deleteSample = (id: number) => request<{ ok: boolean }>(`/api/samples/${id}`, { method: "DELETE" });
-export const startTrain = () =>
-  request<{ ok: boolean; job_id: number; classes: string[]; images: number }>("/api/train", {
-    method: "POST",
-  });
+export const startTrain = (model_name: string) =>
+  request<{ ok: boolean; job_id: number; classes: string[]; images: number; model_name: string }>(
+    `/api/train?model_name=${encodeURIComponent(model_name)}`,
+    { method: "POST" },
+  );
+export const listModels = () => request<{ active: string | null; models: WorkerModel[] }>("/api/models");
+export const activateModel = (name: string) =>
+  request<WorkerModel>("/api/models/active", { method: "POST", body: JSON.stringify({ name }) });
+export const importModel = (file: File, name: string) => {
+  const body = new FormData();
+  body.append("file", file);
+  body.append("name", name);
+  return request<WorkerModel>("/api/models/import", { method: "POST", body });
+};
 export const trainStatus = () => request<TrainStatus>("/api/train/status");
 export const saveInference = (body: Record<string, unknown>) =>
   request<Settings>("/api/inference", { method: "PUT", body: JSON.stringify(body) });

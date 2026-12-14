@@ -15,9 +15,20 @@ from uuid import uuid4
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 from PIL import Image
+from pydantic import BaseModel
+
+from .catalog import (
+    ModelGuard,
+    activate,
+    active_file,
+    active_name,
+    assert_trainable,
+    describe,
+    import_weights,
+    publish_trained,
+)
 
 DATA_DIR = Path(os.environ.get("DATA_DIR", Path(__file__).resolve().parent.parent / "data"))
-MODEL_PATH = Path(os.environ.get("MODEL_PATH", DATA_DIR / "models" / "detector.pt"))
 
 app = FastAPI(title="UTM inference worker", version="1.0.0")
 _jobs: dict[str, dict] = {}
@@ -40,16 +51,32 @@ def device_info() -> tuple[str, str | None]:
 
 def _load_model():
     global _model, _loaded_path
-    if not MODEL_PATH.is_file():
+    path = active_file()
+    if path is None:
         return None
     try:
         from ultralytics import YOLO
     except Exception:
         return None
-    if _model is None or _loaded_path != str(MODEL_PATH):
-        _model = YOLO(str(MODEL_PATH))
-        _loaded_path = str(MODEL_PATH)
+    if _model is None or _loaded_path != str(path):
+        try:
+            _model = YOLO(str(path))
+        except Exception:
+            _model = None
+            _loaded_path = ""
+            return None
+        _loaded_path = str(path)
     return _model
+
+
+def _forget_model() -> None:
+    global _model, _loaded_path
+    _model = None
+    _loaded_path = ""
+
+
+class ActiveIn(BaseModel):
+    name: str
 
 
 def classes_of(model) -> list[str]:
@@ -61,8 +88,14 @@ def classes_of(model) -> list[str]:
     return list(names)
 
 
+@app.on_event("startup")
+def _startup() -> None:
+    describe()
+
+
 @app.get("/health")
 def health() -> dict:
+    path = active_file()
     model = _load_model()
     device, gpu = device_info()
     return {
@@ -70,7 +103,8 @@ def health() -> dict:
         "device": device,
         "gpu_name": gpu,
         "model_loaded": model is not None,
-        "model_path": str(MODEL_PATH),
+        "model_path": str(path) if path else "",
+        "model_name": active_name(),
         "classes": classes_of(model),
     }
 
@@ -113,7 +147,8 @@ async def detect(frame: UploadFile = File(...), conf: float = Form(0.40)) -> dic
         "latency_ms": round((time.perf_counter() - started) * 1000, 1),
         "device": device,
         "model_loaded": model is not None,
-        "model_path": str(MODEL_PATH),
+        "model_path": str(active_file() or ""),
+        "model_name": active_name(),
     }
 
 
@@ -125,7 +160,7 @@ def _log(job_id: str, line: str, progress: float, status: str) -> None:
         job["status"] = status
 
 
-def _train(job_id: str, raw: bytes) -> None:
+def _train(job_id: str, raw: bytes, model_name: str) -> None:
     work = DATA_DIR / "jobs" / job_id
     if work.exists():
         shutil.rmtree(work)
@@ -182,12 +217,14 @@ def _train(job_id: str, raw: bytes) -> None:
             found = list((work / "runs").rglob("best.pt"))
             best = found[0] if found else best
         if best.is_file():
-            MODEL_PATH.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(best, MODEL_PATH)
-            global _model, _loaded_path
-            _model = None
-            _loaded_path = ""
-            _log(job_id, f"weights {MODEL_PATH}", 1, "done")
+            try:
+                publish_trained(model_name, best)
+            except ModelGuard as exc:
+                _log(job_id, exc.detail, 1, "failed")
+                return
+            if active_name() == model_name:
+                _forget_model()
+            _log(job_id, f"weights {model_name}.pt", 1, "done")
         else:
             _log(job_id, "Training ended without best.pt", 1, "failed")
     except Exception as exc:  # noqa: BLE001
@@ -195,10 +232,14 @@ def _train(job_id: str, raw: bytes) -> None:
 
 
 @app.post("/train")
-async def train(dataset: UploadFile = File(...)) -> dict:
+async def train(dataset: UploadFile = File(...), model_name: str = Form("app-trained")) -> dict:
     raw = await dataset.read()
     if not raw:
         raise HTTPException(400, "Dataset zip is empty")
+    try:
+        target = assert_trainable(model_name)
+    except ModelGuard as exc:
+        raise HTTPException(exc.status, exc.detail) from exc
     job_id = uuid4().hex[:8]
     with _lock:
         _jobs[job_id] = {
@@ -207,9 +248,10 @@ async def train(dataset: UploadFile = File(...)) -> dict:
             "progress": 0,
             "log": "",
             "classes": [],
+            "model_name": target,
         }
-    threading.Thread(target=_train, args=(job_id, raw), daemon=True).start()
-    return {"job_id": job_id, "status": "queued"}
+    threading.Thread(target=_train, args=(job_id, raw, target), daemon=True).start()
+    return {"job_id": job_id, "status": "queued", "model_name": target}
 
 
 @app.get("/train/status")
@@ -224,8 +266,35 @@ def train_status(job_id: str | None = None) -> dict:
         return dict(next(reversed(_jobs.values())))
 
 
+@app.get("/models")
+def models() -> dict:
+    return describe()
+
+
+@app.post("/models/active")
+def models_active(body: ActiveIn) -> dict:
+    try:
+        row = activate(body.name)
+    except ModelGuard as exc:
+        raise HTTPException(exc.status, exc.detail) from exc
+    _forget_model()
+    return row
+
+
+@app.post("/models/import")
+async def models_import(file: UploadFile = File(...), name: str = Form("")) -> dict:
+    raw = await file.read()
+    chosen = name or (file.filename or "")
+    try:
+        row = import_weights(chosen, raw)
+    except ModelGuard as exc:
+        raise HTTPException(exc.status, exc.detail) from exc
+    return row
+
+
 @app.get("/model")
 def model() -> FileResponse:
-    if not MODEL_PATH.is_file():
+    path = active_file()
+    if path is None:
         raise HTTPException(404, "No weights yet")
-    return FileResponse(MODEL_PATH, media_type="application/octet-stream", filename="detector.pt")
+    return FileResponse(path, media_type="application/octet-stream", filename=path.name)
