@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import importlib.util
+import threading
 import io
 import json
 import os
@@ -38,6 +39,8 @@ def verify_web() -> None:
     os.environ["DATA_DIR"] = tmp
     os.environ["STATION_DB"] = str(Path(tmp) / "station.db")
     os.environ["MQTT_LOG_DISABLE"] = "1"
+    os.environ["WAVES_DISABLE"] = "1"
+    os.environ["WAVE_ACK_TIMEOUT"] = "0.4"
     sys.path.insert(0, str(ROOT / "web" / "backend"))
     from fastapi.testclient import TestClient
     import main as web
@@ -266,6 +269,184 @@ def verify_web() -> None:
         check("mqtt retain bounds", bounds.status_code == 400)
         saved_log = client.put("/api/mqtt-log/settings", json={"retain_days": 7, "max_rows": 1000, "enabled": False}).json()
         check("mqtt settings", saved_log["retain_days"] == 7 and saved_log["max_rows"] == 1000 and saved_log["enabled"] is False)
+
+        import waves
+
+        product = client.post(
+            "/api/skus",
+            json={
+                "sku": "cookie_top",
+                "name": "Cookie",
+                "barcode": "9551003140140",
+                "uom": "EA",
+                "asm_sku": "140140",
+                "asm_description": "cadburry cookies 50g (2 x 25g)",
+            },
+        )
+        check("asm sku create", product.status_code == 200 and product.json()["asm_sku"] == "140140", product.text)
+        cookie_id = product.json()["id"]
+        plain = client.post(
+            "/api/skus",
+            json={"sku": "cookie_side", "name": "Cookie side", "barcode": "9551003140141", "uom": "EA"},
+        )
+        check("sku without asm", plain.status_code == 200 and plain.json()["asm_sku"] == "")
+        found_code = client.get("/api/skus", params={"q": "140140"}).json()["skus"]
+        check("asm sku search", any(row["sku"] == "cookie_top" for row in found_code))
+        exported_asm = client.get("/api/skus/export").json()["skus"]
+        check("asm sku export", any(row["sku"] == "cookie_top" and row["asm_sku"] == "140140" and row["asm_description"].startswith("cadburry") for row in exported_asm))
+        csv_skus = client.get("/api/skus/export", params={"format": "csv"})
+        check("asm sku csv", csv_skus.status_code == 200 and csv_skus.text.startswith("sku,") and "140140" in csv_skus.text)
+        kept = client.post(
+            "/api/skus/import",
+            files={"file": ("skus.json", io.BytesIO(json.dumps([{"sku": "cookie_top", "name": "Cookie renamed", "barcode": "9551003140140", "uom": "EA"}]).encode()), "application/json")},
+        )
+        check("import keeps asm sku", kept.status_code == 200)
+        still = client.get("/api/skus", params={"q": "cookie_top"}).json()["skus"][0]
+        check("asm sku preserved", still["name"] == "Cookie renamed" and still["asm_sku"] == "140140")
+        csv_body = "sku,name,barcode,uom,asm_sku,asm_description\ncookie_top,Cookie,9551003140140,EA,140141,cookies\n"
+        csv_in = client.post("/api/skus/import", files={"file": ("skus.csv", io.BytesIO(csv_body.encode()), "text/csv")})
+        check("asm sku csv import", csv_in.status_code == 200 and csv_in.json()["upserted"] == 1)
+        renamed = client.get("/api/skus", params={"q": "cookie_top"}).json()["skus"][0]
+        check("asm sku csv applied", renamed["asm_sku"] == "140141" and renamed["asm_description"] == "cookies")
+        client.put(
+            f"/api/skus/{cookie_id}",
+            json={
+                "sku": "cookie_top",
+                "name": "Cookie",
+                "barcode": "9551003140140",
+                "uom": "EA",
+                "asm_sku": "140140",
+                "asm_description": "cadburry cookies 50g (2 x 25g)",
+            },
+        )
+        master = web._master_payload()
+        check(
+            "master keeps vision sku",
+            any(row["sku"] == "cookie_top" for row in master["barcodes"]) and all(row["sku"] != "140140" and "asm_sku" not in row for row in master["barcodes"]),
+        )
+        pushed = web._config_payload(web.db.get_settings())
+        check("push skips asm sku", all("asm_sku" not in row and row["sku"] != "140140" for row in pushed["barcodes"]))
+        wave_state = client.get("/api/waves/status").json()
+        log_state = client.get("/api/mqtt-log/status").json()
+        check(
+            "wave client",
+            wave_state["client_id"].startswith("utm-console-wave-")
+            and wave_state["client_id"] != log_state["client_id"]
+            and wave_state["client_id"] != "utm-pi-agent"
+            and "station-secret" not in json.dumps(wave_state),
+        )
+        check("wave client stable", client.get("/api/waves/status").json()["client_id"] == wave_state["client_id"])
+        wave_src = (ROOT / "web" / "backend" / "waves.py").read_text()
+        log_src = (ROOT / "web" / "backend" / "mqtt_log.py").read_text()
+        check("wave publishes once", wave_src.count(".publish(") == 1 and "WMS/asm/wave/download" in wave_src and "will_set" not in wave_src)
+        check("log still silent", "client.publish(" not in log_src and "will_set" not in log_src)
+
+        def wave_body(wave_no: str, sku_id: int = cookie_id, qty: int = 3, order_no: str = "ORD-TEST-202608-0999"):
+            return {
+                "waveNo": wave_no,
+                "warehouseId": "WH02",
+                "orders": [
+                    {
+                        "orderNo": order_no,
+                        "consigneeId": "CUST-101",
+                        "route": "ALPHAA-1",
+                        "stop": "Stop A1",
+                        "lines": [{"sku_id": sku_id, "qty": qty, "uom": "EA"}],
+                    }
+                ],
+            }
+
+        missing = client.post("/api/waves", json=wave_body("WAVE-MISS", plain.json()["id"]))
+        check("wave needs asm sku", missing.status_code == 400 and "cookie_side" in missing.json()["detail"])
+        check("wave qty", client.post("/api/waves", json=wave_body("WAVE-QTY", qty=0)).status_code == 400)
+        duplicate = wave_body("WAVE-DUP")
+        duplicate["orders"].append(dict(duplicate["orders"][0]))
+        check("wave unique orders", client.post("/api/waves", json=duplicate).status_code == 400)
+        check("wave needs a line", client.post("/api/waves", json={"waveNo": "WAVE-EMPTY", "warehouseId": "WH01", "orders": []}).status_code == 400)
+        preview = client.post("/api/waves/preview", json=wave_body("WAVE-PREVIEW"))
+        preview_item = preview.json()["payload"]["orders"][0]["items"][0]
+        check(
+            "wave preview",
+            preview.status_code == 200
+            and preview_item["sku"] == "140140"
+            and preview_item["skuDescription"] == "cadburry cookies 50g (2 x 25g)"
+            and preview_item["orderLineNo"] == 1
+            and preview_item["volume"] == 0
+            and waves.sender.published == [],
+        )
+        before_block = len(waves.sender.published)
+        waves.sender.ack_subscribed = False
+        blocked = client.post("/api/waves", json=wave_body("WAVE-BLOCK"))
+        check(
+            "wave waits for subscribe",
+            blocked.status_code == 200
+            and blocked.json()["status"] == "failed"
+            and "ack subscription" in blocked.json()["message"]
+            and len(waves.sender.published) == before_block,
+            blocked.text,
+        )
+        waves.sender.ack_subscribed = True
+
+        def deliver_ack(wave_no: str, body: dict) -> None:
+            deadline = time.time() + 2
+            while time.time() < deadline:
+                if any(item["payload"]["waveNo"] == wave_no for item in waves.sender.published):
+                    waves.sender.deliver(waves.WAVE_ACK, json.dumps(body).encode())
+                    return
+                time.sleep(0.01)
+
+        threading.Thread(
+            target=deliver_ack,
+            args=("WAVE-OK", {"waveNo": "WAVE-OK", "result": 1, "gridAssignments": [{"orderNo": "ORD-TEST-202608-0999", "gridNo": "A1"}]}),
+            daemon=True,
+        ).start()
+        accepted = client.post("/api/waves", json=wave_body("WAVE-OK"))
+        check(
+            "wave accepted",
+            accepted.status_code == 200
+            and accepted.json()["status"] == "accepted"
+            and accepted.json()["orders"][0]["gridNo"] == "A1"
+            and accepted.json()["ack"]["result"] == 1,
+            accepted.text,
+        )
+        sent = waves.sender.published[-1]
+        check(
+            "wave publish shape",
+            sent["topic"] == "WMS/asm/wave/download"
+            and sent["qos"] == 1
+            and sent["payload"]["orders"][0]["items"][0]["sku"] == "140140"
+            and "cookie_top" not in json.dumps(sent["payload"]),
+        )
+        check("warehouse remembered", web.db.get_settings()["wave_warehouse_id"] == "WH02")
+        waves.sender.deliver(
+            "ASM/wms/order/complete",
+            json.dumps({"waveNo": "WAVE-OK", "orderNo": "ORD-TEST-202608-0999"}).encode(),
+        )
+        detail = client.get(f"/api/waves/{accepted.json()['id']}").json()
+        check("wave complete", detail["orders"][0]["complete"] is True and len(detail["events"]) == 1 and detail["complete_count"] == 1)
+        waves.sender.deliver("ASM/wms/order/complete", json.dumps({"waveNo": "OTHER", "orderNo": "NOPE"}).encode())
+        untouched = client.get(f"/api/waves/{accepted.json()['id']}").json()
+        check("wave ignores other", len(untouched["events"]) == 1)
+        published_before_copy = len(waves.sender.published)
+        copied = client.post(f"/api/waves/{accepted.json()['id']}/copy").json()
+        check(
+            "wave copy",
+            copied["waveNo"] != "WAVE-OK"
+            and copied["waveNo"].startswith("WAVE-APP-")
+            and copied["orders"][0]["lines"][0]["sku_id"] == cookie_id
+            and len(waves.sender.published) == published_before_copy,
+        )
+        threading.Thread(
+            target=deliver_ack,
+            args=("WAVE-NO", {"waveNo": "WAVE-NO", "result": 0, "message": "a wave already active"}),
+            daemon=True,
+        ).start()
+        rejected = client.post("/api/waves", json=wave_body("WAVE-NO"))
+        check("wave rejected", rejected.status_code == 200 and rejected.json()["status"] == "rejected" and rejected.json()["message"] == "a wave already active", rejected.text)
+        silent = client.post("/api/waves", json=wave_body("WAVE-SILENT"))
+        check("wave no reply", silent.status_code == 200 and silent.json()["status"] == "no_reply" and silent.json()["message"] == "No reply from ASM within 15 s", silent.text)
+        history = client.get("/api/waves").json()["waves"]
+        check("wave history", any(row["wave_no"] == "WAVE-OK" and row["complete_count"] == 1 for row in history))
 
 
 def verify_pi() -> None:

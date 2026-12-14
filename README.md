@@ -116,12 +116,27 @@ The table shows time in Asia/Kuala_Lumpur with milliseconds. Pause freezes the t
 
 Products live in the console SQLite database, not on the Pi, until you push config. Import accepts:
 
-- A list of `{sku, name, barcode, uom}` objects
+- A list of `{sku, name, barcode, uom, asm_sku?, asm_description?}` objects
 - `{"skus": [ ... ]}`
+- A CSV with those columns
 - `{"barcodes": [{sku, barcode, uom, name?}]}` (a WMS master payload)
 - A vision-identify `classes.json` file: a JSON list of class name strings, or `{"classes": ["SKU-A", "SKU-B"]}`. Each name becomes a SKU. The barcode is left blank if the file has none, and a later import of the same SKU does not wipe a barcode you already typed.
 
-The predicted label must equal the SKU string before the responder will ack a barcode.
+The predicted label must equal the SKU string before the responder will ack a barcode. `asm_sku` is the WMS/ASM code used only by the Waves page (for example `140140`). It is not sent to the Pi and it is not part of master sync. Leaving it out of an import does not clear a code you already saved.
+
+## Waves
+
+**Waves** sends one order wave straight to the ASM. Press **Send** and confirm. That confirmation is the only time the console publishes anything. The message is JSON at QoS 1 on `WMS/asm/wave/download`:
+
+```json
+{"waveNo":"WAVE-APP-20260809143000","warehouseId":"WH01","orders":[{"orderNo":"ORD-APP-20260809143000","consigneeId":"CUST-101","route":"ALPHAA-1","stop":"Stop A1","items":[{"orderLineNo":1,"sku":"140140","skuDescription":"cadburry cookies 50g (2 x 25g)","qty":3,"uom":"EA","volume":0}]}]}
+```
+
+`sku` in that payload is the product's ASM SKU code, not the vision label (`cookie_top` is not a valid wave SKU). The wave client id is `utm-console-wave-<suffix>`, stored in the station database. It is not the MQTT log client and it is not `utm-pi-agent`. It subscribes to `WMS/asm/wave/download/ack` before it publishes, and it also subscribes to `ASM/wms/#` so it can attach progress. Those subscriptions do not publish. There is no will message.
+
+The ack is keyed by `waveNo`. `result: 1` includes `gridAssignments` of `{orderNo, gridNo}`. `result: 0` includes `message`, for example when a wave is already active or the SKU is unknown on the ASM. If nothing arrives within 15 seconds the page shows **No reply from ASM within 15 s**.
+
+The WMS has no record of a wave sent from this page. The ASM still publishes completion, including on `ASM/wms/order/complete`, and the WMS receives those messages too. A WMS wave and an app wave cannot both be active; the ASM rejects the second one. Saved waves keep the payload, the time, the ack, and later completion messages whose `waveNo` or `orderNo` matches. **Resend as copy** fills the form with a new wave number and does not publish until you send again.
 
 ## Responder
 

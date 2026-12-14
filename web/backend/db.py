@@ -36,6 +36,8 @@ DEFAULTS: dict[str, object] = {
     "mqtt_log_retain_days": 30,
     "mqtt_log_max_rows": 500000,
     "mqtt_log_client_suffix": "",
+    "wave_client_suffix": "",
+    "wave_warehouse_id": "WH01",
 }
 
 _lock = threading.RLock()
@@ -135,14 +137,43 @@ def init(conn: sqlite3.Connection) -> None:
         CREATE INDEX IF NOT EXISTS idx_mqtt_log_received ON mqtt_log(received_at);
         CREATE INDEX IF NOT EXISTS idx_mqtt_log_topic ON mqtt_log(topic);
         CREATE INDEX IF NOT EXISTS idx_mqtt_log_corr ON mqtt_log(correlation_id);
+        CREATE TABLE IF NOT EXISTS waves (
+            id INTEGER PRIMARY KEY,
+            wave_no TEXT NOT NULL,
+            warehouse_id TEXT NOT NULL,
+            request TEXT NOT NULL,
+            payload TEXT NOT NULL,
+            sent_at TEXT NOT NULL,
+            ack TEXT,
+            status TEXT NOT NULL,
+            message TEXT NOT NULL DEFAULT ''
+        );
+        CREATE INDEX IF NOT EXISTS idx_waves_no ON waves(wave_no);
+        CREATE INDEX IF NOT EXISTS idx_waves_sent ON waves(sent_at);
+        CREATE TABLE IF NOT EXISTS wave_events (
+            id INTEGER PRIMARY KEY,
+            wave_id INTEGER NOT NULL REFERENCES waves(id) ON DELETE CASCADE,
+            received_at TEXT NOT NULL,
+            topic TEXT NOT NULL,
+            payload TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_wave_events_wave ON wave_events(wave_id);
         """
     )
+    _add_column(conn, "skus", "asm_sku", "TEXT NOT NULL DEFAULT ''")
+    _add_column(conn, "skus", "asm_description", "TEXT NOT NULL DEFAULT ''")
     _drop_synthetic_column(conn, "telemetry")
     _drop_synthetic_column(conn, "trials")
     conn.execute(
         "DELETE FROM settings WHERE key IN ('inference_mode', 'inference_model', 'inference_fallback')"
     )
     conn.commit()
+
+
+def _add_column(conn: sqlite3.Connection, table: str, name: str, typedef: str) -> None:
+    cols = [row[1] for row in conn.execute(f"PRAGMA table_info({table})")]
+    if name not in cols:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {typedef}")
 
 
 def _drop_synthetic_column(conn: sqlite3.Connection, table: str) -> None:

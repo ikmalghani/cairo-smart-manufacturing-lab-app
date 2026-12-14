@@ -1,4 +1,4 @@
-import { Cable, Cpu, Crosshair, Database, ScrollText, Video } from "lucide-react";
+import { Cable, Cpu, Crosshair, Database, ScrollText, Send, Video } from "lucide-react";
 import { useEffect, useState } from "react";
 import { Link, NavLink, Outlet } from "react-router-dom";
 import { getStatus } from "../api";
@@ -8,6 +8,7 @@ const NAV = [
   { to: "/", label: "Station", icon: Video, end: true },
   { to: "/capture", label: "Capture & train", icon: Crosshair, end: false },
   { to: "/skus", label: "SKU database", icon: Database, end: false },
+  { to: "/waves", label: "Waves", icon: Send, end: false },
   { to: "/inference", label: "Inference", icon: Cpu, end: false },
   { to: "/connect", label: "Connect", icon: Cable, end: false },
   { to: "/mqtt", label: "MQTT log", icon: ScrollText, end: false },

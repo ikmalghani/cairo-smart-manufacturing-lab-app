@@ -6,6 +6,7 @@ import { MqttLogPage } from "./pages/MqttLogPage";
 import { InferencePage } from "./pages/InferencePage";
 import { SkuPage } from "./pages/SkuPage";
 import { StationPage } from "./pages/StationPage";
+import { WavesPage } from "./pages/WavesPage";
 
 export default function App() {
   return (
@@ -14,6 +15,7 @@ export default function App() {
         <Route path="/" element={<StationPage />} />
         <Route path="/capture" element={<CapturePage />} />
         <Route path="/skus" element={<SkuPage />} />
+        <Route path="/waves" element={<WavesPage />} />
         <Route path="/inference" element={<InferencePage />} />
         <Route path="/connect" element={<ConnectPage />} />
         <Route path="/mqtt" element={<MqttLogPage />} />

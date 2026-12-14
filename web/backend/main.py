@@ -23,6 +23,7 @@ from pydantic import BaseModel, Field
 
 import db
 import mqtt_log
+import waves
 from configsync import compare_push
 
 app = FastAPI(title="UTM station", version="1.0.0")
@@ -76,6 +77,28 @@ class SkuIn(BaseModel):
     name: str
     barcode: str
     uom: str = "EA"
+    asm_sku: str = ""
+    asm_description: str = ""
+
+
+class WaveLineIn(BaseModel):
+    sku_id: int
+    qty: int
+    uom: str = ""
+
+
+class WaveOrderIn(BaseModel):
+    orderNo: str
+    consigneeId: str = ""
+    route: str = ""
+    stop: str = ""
+    lines: list[WaveLineIn]
+
+
+class WaveIn(BaseModel):
+    waveNo: str
+    warehouseId: str = "WH01"
+    orders: list[WaveOrderIn]
 
 
 class BBoxIn(BaseModel):
@@ -192,9 +215,9 @@ def _sku_rows(q: str | None = None) -> list[dict]:
     """
     args: list = []
     if q:
-        sql += " WHERE s.sku LIKE ? OR s.name LIKE ? OR s.barcode LIKE ?"
+        sql += " WHERE s.sku LIKE ? OR s.name LIKE ? OR s.barcode LIKE ? OR s.asm_sku LIKE ? OR s.asm_description LIKE ?"
         like = f"%{q.strip()}%"
-        args = [like, like, like]
+        args = [like, like, like, like, like]
     sql += " ORDER BY s.sku"
     return [dict(row) for row in conn.execute(sql, args)]
 
@@ -577,11 +600,13 @@ def _merge_connect(body: ConnectIn) -> dict:
 def _startup() -> None:
     db.get_conn()
     mqtt_log.listener.start()
+    waves.sender.start()
 
 
 @app.on_event("shutdown")
 def _shutdown() -> None:
     mqtt_log.listener.stop()
+    waves.sender.stop()
 
 
 @app.get("/api/health")
@@ -811,6 +836,7 @@ def write_settings(body: SettingsPatch) -> dict:
             raise _translate(exc, current) from exc
     updated = db.update_settings(patch)
     mqtt_log.listener.reconfigure()
+    waves.sender.reconfigure()
     return db.public_settings(updated)
 
 
@@ -984,14 +1010,19 @@ def create_sku(body: SkuIn) -> dict:
     name = body.name.strip()
     barcode = body.barcode.strip()
     uom = body.uom.strip() or "EA"
+    asm_sku = body.asm_sku.strip()
+    asm_description = body.asm_description.strip()
     if not sku or not name or not barcode:
         raise HTTPException(400, "SKU, product name, and barcode are required")
     ts = iso_now()
     conn = db.get_conn()
     try:
         cur = conn.execute(
-            "INSERT INTO skus (sku, name, barcode, uom, model_status, created_at, updated_at) VALUES (?, ?, ?, ?, 'untrained', ?, ?)",
-            (sku, name, barcode, uom, ts, ts),
+            """
+            INSERT INTO skus (sku, name, barcode, uom, asm_sku, asm_description, model_status, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, 'untrained', ?, ?)
+            """,
+            (sku, name, barcode, uom, asm_sku, asm_description, ts, ts),
         )
         conn.commit()
     except sqlite3.IntegrityError as exc:
@@ -1009,6 +1040,8 @@ def update_sku(sku_id: int, body: SkuIn) -> dict:
     name = body.name.strip()
     barcode = body.barcode.strip()
     uom = body.uom.strip() or "EA"
+    asm_sku = body.asm_sku.strip()
+    asm_description = body.asm_description.strip()
     if not sku or not name or not barcode:
         raise HTTPException(400, "SKU, product name, and barcode are required")
     conn = db.get_conn()
@@ -1017,8 +1050,11 @@ def update_sku(sku_id: int, body: SkuIn) -> dict:
         raise HTTPException(404, "SKU was not found")
     try:
         conn.execute(
-            "UPDATE skus SET sku = ?, name = ?, barcode = ?, uom = ?, updated_at = ? WHERE id = ?",
-            (sku, name, barcode, uom, iso_now(), sku_id),
+            """
+            UPDATE skus SET sku = ?, name = ?, barcode = ?, uom = ?, asm_sku = ?, asm_description = ?, updated_at = ?
+            WHERE id = ?
+            """,
+            (sku, name, barcode, uom, asm_sku, asm_description, iso_now(), sku_id),
         )
         conn.commit()
     except sqlite3.IntegrityError as exc:
@@ -1048,30 +1084,56 @@ def delete_sku(sku_id: int) -> dict:
     return {"ok": True}
 
 
-@app.get("/api/skus/export")
-def export_skus() -> dict:
+def _sku_export_row(row: dict) -> dict:
     return {
-        "skus": [
-            {
-                "sku": row["sku"],
-                "name": row["name"],
-                "barcode": row["barcode"],
-                "uom": row["uom"],
-                "model_status": row["model_status"],
-                "samples": row["samples"],
-            }
-            for row in _sku_rows()
-        ]
+        "sku": row["sku"],
+        "name": row["name"],
+        "barcode": row["barcode"],
+        "uom": row["uom"],
+        "asm_sku": row.get("asm_sku") or "",
+        "asm_description": row.get("asm_description") or "",
+        "model_status": row["model_status"],
+        "samples": row["samples"],
     }
+
+
+@app.get("/api/skus/export")
+def export_skus(format: str = "json"):
+    rows = [_sku_export_row(row) for row in _sku_rows()]
+    if format == "csv":
+        buf = io.StringIO()
+        fields = ["sku", "name", "barcode", "uom", "asm_sku", "asm_description"]
+        writer = csv.DictWriter(buf, fieldnames=fields, extrasaction="ignore")
+        writer.writeheader()
+        writer.writerows(rows)
+        return Response(
+            content=buf.getvalue(),
+            media_type="text/csv",
+            headers={"Content-Disposition": "attachment; filename=utm-skus.csv"},
+        )
+    if format != "json":
+        raise HTTPException(400, "Export format must be json or csv")
+    return {"skus": rows}
 
 
 @app.post("/api/skus/import")
 async def import_skus(file: UploadFile = File(...)) -> dict:
     raw = await file.read()
     try:
-        payload = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise HTTPException(400, "Import file is not JSON") from exc
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise HTTPException(400, "Import file is not UTF-8") from exc
+    name = (file.filename or "").lower()
+    if name.endswith(".csv") or (text.lstrip()[:1] not in "{["):
+        try:
+            payload = list(csv.DictReader(io.StringIO(text)))
+        except csv.Error as exc:
+            raise HTTPException(400, "Import file is not CSV") from exc
+    else:
+        try:
+            payload = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise HTTPException(400, "Import file is not JSON") from exc
     if isinstance(payload, dict) and "barcodes" in payload:
         items = []
         for entry in payload["barcodes"]:
@@ -1123,9 +1185,76 @@ async def import_skus(file: UploadFile = File(...)) -> dict:
                 """,
                 (sku, name, uom, ts, ts),
             )
+        asm_sets = []
+        asm_args: list = []
+        if "asm_sku" in item:
+            asm_sets.append("asm_sku = ?")
+            asm_args.append(str(item.get("asm_sku") or "").strip())
+        if "asm_description" in item:
+            asm_sets.append("asm_description = ?")
+            asm_args.append(str(item.get("asm_description") or "").strip())
+        if asm_sets:
+            asm_args.append(sku)
+            conn.execute(f"UPDATE skus SET {', '.join(asm_sets)} WHERE sku = ?", asm_args)
         upserted += 1
     conn.commit()
     return {"ok": True, "upserted": upserted}
+
+
+def _wave_body(body: WaveIn) -> dict:
+    return body.model_dump()
+
+
+@app.get("/api/waves/status")
+def wave_status() -> dict:
+    return waves.sender.status()
+
+
+@app.get("/api/waves/defaults")
+def wave_defaults() -> dict:
+    state = waves.sender.status()
+    state["wave_no"] = waves.new_wave_no()
+    state["consignee_id"] = waves.DEFAULT_CONSIGNEE
+    state["route"] = waves.DEFAULT_ROUTE
+    state["stop"] = waves.DEFAULT_STOP
+    return state
+
+
+@app.get("/api/waves")
+def wave_list() -> dict:
+    return waves.list_waves()
+
+
+@app.get("/api/waves/{wave_id}")
+def wave_detail(wave_id: int) -> dict:
+    found = waves.get_wave(wave_id)
+    if found is None:
+        raise HTTPException(404, "Wave was not found")
+    return found
+
+
+@app.post("/api/waves/preview")
+def wave_preview(body: WaveIn) -> dict:
+    try:
+        return waves.preview(_wave_body(body))
+    except waves.WaveError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@app.post("/api/waves")
+def wave_send(body: WaveIn) -> dict:
+    try:
+        return waves.send(_wave_body(body))
+    except waves.WaveError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@app.post("/api/waves/{wave_id}/copy")
+def wave_copy(wave_id: int) -> dict:
+    draft = waves.copy_wave(wave_id)
+    if draft is None:
+        raise HTTPException(404, "Wave was not found")
+    return draft
 
 
 @app.post("/api/skus/sync")
@@ -1482,6 +1611,7 @@ def push_config(body: ConnectIn) -> dict:
     _validate_settings(patch)
     updated = db.update_settings(patch)
     mqtt_log.listener.reconfigure()
+    waves.sender.reconfigure()
     payload = _config_payload(updated)
     try:
         response = httpx.post(

@@ -5,7 +5,7 @@ import type { OutletContext } from "../components/Shell";
 import { Button, Field, ModelStatus, Notice, SelectInput, TextInput } from "../components/ui";
 import type { Sku } from "../types";
 
-const EMPTY = { sku: "", name: "", barcode: "", uom: "EA" };
+const EMPTY = { sku: "", name: "", barcode: "", uom: "EA", asm_sku: "", asm_description: "" };
 
 export function SkuPage() {
   const [query, setQuery] = useState("");
@@ -41,7 +41,14 @@ export function SkuPage() {
 
   function openEdit(row: Sku) {
     setEditing(row);
-    setForm({ sku: row.sku, name: row.name, barcode: row.barcode, uom: row.uom });
+    setForm({
+      sku: row.sku,
+      name: row.name,
+      barcode: row.barcode,
+      uom: row.uom,
+      asm_sku: row.asm_sku || "",
+      asm_description: row.asm_description || "",
+    });
     setConfirming(false);
     setOpen(true);
   }
@@ -119,7 +126,7 @@ export function SkuPage() {
         <h1 className="mr-auto font-medium">SKU database</h1>
         <input
           className="field max-w-xs"
-          placeholder="Search SKU, name, or barcode"
+          placeholder="Search SKU, name, barcode, or ASM code"
           value={query}
           onChange={(event) => setQuery(event.target.value)}
           aria-label="Search products"
@@ -127,11 +134,14 @@ export function SkuPage() {
         <Button type="button" tone="quiet" onClick={onExport}>
           Export JSON
         </Button>
+        <a className="btn btn-quiet press inline-flex items-center" href="/api/skus/export?format=csv">
+          Export CSV
+        </a>
         <label className="btn btn-quiet press inline-flex cursor-pointer items-center">
-          Import JSON
+          Import
           <input
             type="file"
-            accept="application/json,.json"
+            accept="application/json,.json,text/csv,.csv"
             className="sr-only"
             onChange={(event) => onImport(event.target.files?.[0])}
           />
@@ -162,7 +172,7 @@ export function SkuPage() {
         <table className="w-full border-collapse text-left">
           <thead className="sticky top-0 bg-card text-secondary">
             <tr className="border-b border-[rgba(237,237,237,0.08)]">
-              {["SKU", "Product name", "Barcode", "UOM", "Samples", "Model status", ""].map((heading) => (
+              {["SKU", "Product name", "Barcode", "ASM SKU", "UOM", "Samples", "Model status", ""].map((heading) => (
                 <th key={heading || "actions"} className="px-4 py-3 font-medium">
                   {heading}
                 </th>
@@ -172,7 +182,7 @@ export function SkuPage() {
           <tbody>
             {rows.length === 0 ? (
               <tr>
-                <td colSpan={7} className="px-4 py-8 text-secondary">
+                <td colSpan={8} className="px-4 py-8 text-secondary">
                   {query ? "No products match this search" : "No products yet"}
                 </td>
               </tr>
@@ -182,6 +192,7 @@ export function SkuPage() {
                 <td className="num px-4 py-3">{row.sku}</td>
                 <td className="px-4 py-3">{row.name}</td>
                 <td className="num px-4 py-3">{row.barcode}</td>
+                <td className="num px-4 py-3">{row.asm_sku}</td>
                 <td className="num px-4 py-3">{row.uom}</td>
                 <td className="num px-4 py-3">{row.samples}</td>
                 <td className="px-4 py-3">
@@ -205,7 +216,7 @@ export function SkuPage() {
 
       {open ? (
         <div className="fixed inset-0 z-20 flex justify-end bg-[rgba(0,0,0,0.45)]">
-          <div className="flex h-full w-full max-w-[400px] flex-col gap-4 border-l border-[rgba(237,237,237,0.08)] bg-card p-6" role="dialog" aria-modal="true" aria-label={editing ? "Edit product" : "Add product"}>
+          <div className="flex h-full w-full max-w-[400px] flex-col gap-4 overflow-auto border-l border-[rgba(237,237,237,0.08)] bg-card p-6" role="dialog" aria-modal="true" aria-label={editing ? "Edit product" : "Add product"}>
             <div className="flex items-center justify-between">
               <h2 className="font-medium">{editing ? "Edit product" : "Add product"}</h2>
               <button type="button" className="text-secondary hover:text-ink" onClick={() => setOpen(false)}>
@@ -227,6 +238,12 @@ export function SkuPage() {
                   <option key={uom}>{uom}</option>
                 ))}
               </SelectInput>
+            </Field>
+            <Field label="ASM SKU" hint="WMS code such as 140140. The vision label is not a wave SKU.">
+              <TextInput className="num" value={form.asm_sku} onChange={(event) => setForm({ ...form, asm_sku: event.target.value })} />
+            </Field>
+            <Field label="ASM description">
+              <TextInput value={form.asm_description} onChange={(event) => setForm({ ...form, asm_description: event.target.value })} />
             </Field>
             {error ? <Notice tone="err">{error}</Notice> : null}
             <div className="mt-auto flex gap-2">

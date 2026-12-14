@@ -7,6 +7,9 @@ import type {
   Settings,
   Sku,
   Status,
+  WaveDraft,
+  WaveRecord,
+  WaveStatus,
   TelemetryPoint,
   TrainStatus,
   WorkerModel,
@@ -56,9 +59,9 @@ export const getTelemetry = () =>
   request<{ current: TelemetryPoint | null; history: TelemetryPoint[]; error: string | null }>("/api/telemetry");
 export const getDetections = () => request<{ detections: Detection[]; error?: string | null }>("/api/detections");
 export const listSkus = (q?: string) => request<{ skus: Sku[] }>(`/api/skus${q ? `?q=${encodeURIComponent(q)}` : ""}`);
-export const createSku = (body: { sku: string; name: string; barcode: string; uom: string }) =>
+export const createSku = (body: { sku: string; name: string; barcode: string; uom: string; asm_sku?: string; asm_description?: string }) =>
   request<Sku>("/api/skus", { method: "POST", body: JSON.stringify(body) });
-export const updateSku = (id: number, body: { sku: string; name: string; barcode: string; uom: string }) =>
+export const updateSku = (id: number, body: { sku: string; name: string; barcode: string; uom: string; asm_sku: string; asm_description: string }) =>
   request<Sku>(`/api/skus/${id}`, { method: "PUT", body: JSON.stringify(body) });
 export const deleteSku = (id: number) => request<{ ok: boolean }>(`/api/skus/${id}`, { method: "DELETE" });
 export const exportSkus = () => request<{ skus: Sku[] }>("/api/skus/export");
@@ -69,6 +72,15 @@ export const importSkus = (file: File) => {
 };
 export const syncSkus = () =>
   request<{ ok: boolean; payload: unknown; detail?: string }>("/api/skus/sync", { method: "POST" });
+export const waveDefaults = () => request<WaveStatus>("/api/waves/defaults");
+export const waveStatus = () => request<WaveStatus>("/api/waves/status");
+export const listWaves = () => request<{ waves: WaveRecord[] }>("/api/waves");
+export const getWave = (id: number) => request<WaveRecord>(`/api/waves/${id}`);
+export const previewWave = (body: WaveDraft) =>
+  request<{ payload: unknown }>("/api/waves/preview", { method: "POST", body: JSON.stringify(body) });
+export const sendWave = (body: WaveDraft) =>
+  request<WaveRecord>("/api/waves", { method: "POST", body: JSON.stringify(body) });
+export const copyWave = (id: number) => request<WaveDraft>(`/api/waves/${id}/copy`, { method: "POST" });
 export const listSamples = (skuId: number) => request<{ samples: Sample[] }>(`/api/samples?sku_id=${skuId}`);
 export const captureFrame = (sku_id: number) =>
   request<Sample>("/api/capture", { method: "POST", body: JSON.stringify({ sku_id }) });

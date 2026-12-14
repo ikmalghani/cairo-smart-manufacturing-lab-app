@@ -72,8 +72,77 @@ export type Sku = {
   name: string;
   barcode: string;
   uom: string;
+  asm_sku: string;
+  asm_description: string;
   model_status: string;
   samples: number;
+};
+
+export type WaveLine = {
+  sku_id: number;
+  qty: number;
+  uom: string;
+};
+
+export type WaveDraftOrder = {
+  orderNo: string;
+  consigneeId: string;
+  route: string;
+  stop: string;
+  lines: WaveLine[];
+};
+
+export type WaveDraft = {
+  waveNo: string;
+  warehouseId: string;
+  orders: WaveDraftOrder[];
+};
+
+export type WaveItem = {
+  orderLineNo: number;
+  sku: string;
+  skuDescription: string;
+  qty: number;
+  uom: string;
+  volume: number;
+};
+
+export type WaveOrderResult = {
+  orderNo: string;
+  consigneeId: string;
+  route: string;
+  stop: string;
+  gridNo: string | number | null;
+  complete: boolean;
+  items: WaveItem[];
+};
+
+export type WaveRecord = {
+  id: number;
+  wave_no: string;
+  warehouse_id: string;
+  sent_at: string;
+  status: "sending" | "accepted" | "rejected" | "no_reply" | "failed";
+  message: string;
+  payload: { waveNo: string; warehouseId: string; orders: { orderNo: string; items: WaveItem[] }[] } | null;
+  ack: { waveNo?: string; result?: number; message?: string; gridAssignments?: { orderNo: string; gridNo: string | number }[] } | null;
+  request: WaveDraft | null;
+  orders: WaveOrderResult[];
+  order_count: number;
+  complete_count: number;
+  events: { id: number; received_at: string; topic: string; payload: unknown }[];
+};
+
+export type WaveStatus = {
+  listening: boolean;
+  client_id: string;
+  broker: string;
+  warning: string | null;
+  warehouse_id: string;
+  wave_no?: string;
+  consignee_id?: string;
+  route?: string;
+  stop?: string;
 };
 
 export type Sample = {
