@@ -32,6 +32,10 @@ DEFAULTS: dict[str, object] = {
     "inference_model_name": "detector",
     "inference_conf": 0.40,
     "inference_timeout_ms": 2500,
+    "mqtt_log_enabled": True,
+    "mqtt_log_retain_days": 30,
+    "mqtt_log_max_rows": 500000,
+    "mqtt_log_client_suffix": "",
 }
 
 _lock = threading.RLock()
@@ -116,6 +120,21 @@ def init(conn: sqlite3.Connection) -> None:
         );
         CREATE INDEX IF NOT EXISTS idx_telemetry_ts ON telemetry(ts);
         CREATE INDEX IF NOT EXISTS idx_samples_sku ON samples(sku_id);
+        CREATE TABLE IF NOT EXISTS mqtt_log (
+            id INTEGER PRIMARY KEY,
+            received_at TEXT NOT NULL,
+            topic TEXT NOT NULL,
+            qos INTEGER NOT NULL,
+            retain INTEGER NOT NULL,
+            payload_size INTEGER NOT NULL,
+            payload_text TEXT NOT NULL,
+            payload_base64 INTEGER NOT NULL,
+            truncated INTEGER NOT NULL,
+            correlation_id TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_mqtt_log_received ON mqtt_log(received_at);
+        CREATE INDEX IF NOT EXISTS idx_mqtt_log_topic ON mqtt_log(topic);
+        CREATE INDEX IF NOT EXISTS idx_mqtt_log_corr ON mqtt_log(correlation_id);
         """
     )
     _drop_synthetic_column(conn, "telemetry")

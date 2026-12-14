@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import importlib.util
 import io
 import json
@@ -36,6 +37,7 @@ def verify_web() -> None:
     tmp = tempfile.mkdtemp(prefix="utm-web-")
     os.environ["DATA_DIR"] = tmp
     os.environ["STATION_DB"] = str(Path(tmp) / "station.db")
+    os.environ["MQTT_LOG_DISABLE"] = "1"
     sys.path.insert(0, str(ROOT / "web" / "backend"))
     from fastapi.testclient import TestClient
     import main as web
@@ -183,6 +185,87 @@ def verify_web() -> None:
         check("up to date", fresh["state"] == "up_to_date" and fresh["detail"] == "Up to date (pushed 2026-12-14T08:00:00+00:00)")
         lost = configsync.compare_push(changed, None, {}, None)
         check("config lost", lost["state"] == "not_pushed" and lost["detail"] == "Not pushed: Pi config was lost" and lost["differs"] == ["Pi has no saved config"])
+
+        import mqtt_log
+
+        check(
+            "suback refused",
+            mqtt_log.suback_warning([128]) == "MQTT log not listening: broker refused the subscription (128)",
+        )
+        check("suback granted", mqtt_log.suback_warning([0]) is None)
+        check(
+            "wildcard parent",
+            mqtt_log.mqtt_topic_match("ASM/wms/barcode/#", "ASM/wms/barcode")
+            and mqtt_log.mqtt_topic_match("ASM/+/barcode", "ASM/wms/barcode")
+            and not mqtt_log.mqtt_topic_match("ASM/+", "ASM/wms/barcode"),
+        )
+        source = (ROOT / "web" / "backend" / "mqtt_log.py").read_text()
+        check("mqtt read only", "will_set" not in source and "client.publish(" not in source)
+        status_log = client.get("/api/mqtt-log/status").json()
+        check(
+            "mqtt log client",
+            status_log["client_id"].startswith("utm-console-log-")
+            and status_log["client_id"] != "utm-pi-agent"
+            and status_log["listening"] is False
+            and status_log["warning"] == "MQTT log not listening: listener is off"
+            and "mqtt_password" not in status_log
+            and "station-secret" not in json.dumps(status_log),
+            str(status_log),
+        )
+        again = client.get("/api/mqtt-log/status").json()
+        check("mqtt log client stable", again["client_id"] == status_log["client_id"])
+        mqtt_log.record_payload("ASM/wms/barcode/identify", 0, False, json.dumps({"id": "noread-9", "result": 0}).encode())
+        mqtt_log.record_payload(
+            "ASM/wms/barcode/identify/ack",
+            0,
+            True,
+            json.dumps({"id": "noread-9", "result": 1, "barcode": "955"}).encode(),
+        )
+        mqtt_log.record_payload("WMS/other", 0, False, b"\xff\xfe not utf8")
+        huge = ("x" * (70 * 1024)).encode()
+        mqtt_log.record_payload("WMS/big", 0, False, huge)
+        listed = client.get("/api/mqtt-log", params={"topic": "ASM/wms/barcode/#"}).json()
+        check("mqtt wildcard", listed["total"] == 2 and {row["topic"] for row in listed["messages"]} == {"ASM/wms/barcode/identify", "ASM/wms/barcode/identify/ack"})
+        related = client.get("/api/mqtt-log", params={"correlation_id": "noread-9"}).json()
+        check("mqtt correlation", related["total"] == 2 and all(row["correlation_id"] == "noread-9" for row in related["messages"]))
+        text = client.get("/api/mqtt-log", params={"q": "955"}).json()
+        check("mqtt text", text["total"] == 1 and text["messages"][0]["topic"].endswith("/ack"))
+        binary = client.get("/api/mqtt-log", params={"topic": "WMS/other"}).json()
+        check("mqtt binary", binary["messages"][0]["payload_base64"] is True and binary["messages"][0]["payload_size"] > 0)
+        capped = client.get("/api/mqtt-log", params={"topic": "WMS/big"}).json()["messages"][0]
+        check("mqtt truncated", capped["truncated"] is True and capped["payload_size"] == 70 * 1024 and len(capped["payload_text"]) == 64 * 1024)
+        topics = client.get("/api/mqtt-log/topics").json()["topics"]
+        check("mqtt topics", any(row["topic"] == "ASM/wms/barcode/identify/ack" and row["count"] == 1 for row in topics))
+        exported = client.get("/api/mqtt-log/export", params={"format": "jsonl", "correlation_id": "noread-9"})
+        check("mqtt jsonl", exported.status_code == 200 and exported.text.count("\n") == 2 and "noread-9" in exported.text)
+        csv_out = client.get("/api/mqtt-log/export", params={"format": "csv", "topic": "ack"})
+        check("mqtt csv", csv_out.status_code == 200 and "identify/ack" in csv_out.text and csv_out.text.startswith("id,"))
+        empty = client.get("/api/mqtt-log", params={"topic": "nothing/here"}).json()
+        check("mqtt empty", empty["messages"] == [] and empty["total"] == 0)
+        times = [row["received_at"] for row in related["messages"]]
+        ranged = client.get(
+            "/api/mqtt-log",
+            params={"start": min(times), "end": max(times), "correlation_id": "noread-9"},
+        ).json()
+        check("mqtt time", ranged["total"] == 2)
+        future = client.get("/api/mqtt-log", params={"start": "2999-01-01T00:00:00.000+00:00"}).json()
+        check("mqtt time empty", future["total"] == 0 and future["messages"] == [])
+        page = client.get("/api/mqtt-log", params={"limit": 1, "offset": 1}).json()
+        check("mqtt page", page["total"] == 4 and len(page["messages"]) == 1 and page["offset"] == 1)
+        async def _first_sse() -> str:
+            response = await web.mqtt_log_stream()
+            agen = response.body_iterator
+            try:
+                chunk = await agen.__anext__()
+            finally:
+                await agen.aclose()
+            return chunk.decode() if isinstance(chunk, bytes) else str(chunk)
+
+        check("mqtt stream", asyncio.run(_first_sse()).startswith(": listening"))
+        bounds = client.put("/api/mqtt-log/settings", json={"retain_days": 0})
+        check("mqtt retain bounds", bounds.status_code == 400)
+        saved_log = client.put("/api/mqtt-log/settings", json={"retain_days": 7, "max_rows": 1000, "enabled": False}).json()
+        check("mqtt settings", saved_log["retain_days"] == 7 and saved_log["max_rows"] == 1000 and saved_log["enabled"] is False)
 
 
 def verify_pi() -> None:

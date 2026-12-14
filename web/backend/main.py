@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import csv
 import io
 import json
 import os
@@ -21,6 +22,7 @@ from fastapi.responses import FileResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 
 import db
+import mqtt_log
 from configsync import compare_push
 
 app = FastAPI(title="UTM station", version="1.0.0")
@@ -574,11 +576,152 @@ def _merge_connect(body: ConnectIn) -> dict:
 @app.on_event("startup")
 def _startup() -> None:
     db.get_conn()
+    mqtt_log.listener.start()
+
+
+@app.on_event("shutdown")
+def _shutdown() -> None:
+    mqtt_log.listener.stop()
 
 
 @app.get("/api/health")
 def health() -> dict:
     return {"ok": True, "service": "utm-station-web"}
+
+
+class MqttLogSettingsIn(BaseModel):
+    enabled: bool | None = None
+    retain_days: int | None = None
+    max_rows: int | None = None
+
+
+def _mqtt_filters(
+    topic: str | None,
+    q: str | None,
+    start: str | None,
+    end: str | None,
+    correlation_id: str | None,
+):
+    return topic or None, q or None, start or None, end or None, correlation_id or None
+
+
+@app.get("/api/mqtt-log/status")
+def mqtt_log_status() -> dict:
+    return mqtt_log.listener.status()
+
+
+@app.get("/api/mqtt-log/settings")
+def mqtt_log_settings() -> dict:
+    settings = db.get_settings()
+    return {
+        "enabled": bool(settings["mqtt_log_enabled"]),
+        "retain_days": int(settings["mqtt_log_retain_days"]),
+        "max_rows": int(settings["mqtt_log_max_rows"]),
+    }
+
+
+@app.put("/api/mqtt-log/settings")
+def mqtt_log_settings_put(body: MqttLogSettingsIn) -> dict:
+    patch = body.model_dump(exclude_none=True)
+    if "retain_days" in patch and not (1 <= int(patch["retain_days"]) <= 365):
+        raise HTTPException(400, "Retention must be between 1 and 365 days")
+    if "max_rows" in patch and not (1000 <= int(patch["max_rows"]) <= 500000):
+        raise HTTPException(400, "Maximum rows must be between 1000 and 500000")
+    updated = db.update_settings(
+        {
+            **({"mqtt_log_enabled": patch["enabled"]} if "enabled" in patch else {}),
+            **({"mqtt_log_retain_days": int(patch["retain_days"])} if "retain_days" in patch else {}),
+            **({"mqtt_log_max_rows": int(patch["max_rows"])} if "max_rows" in patch else {}),
+        }
+    )
+    mqtt_log.listener.reconfigure()
+    return {
+        "enabled": bool(updated["mqtt_log_enabled"]),
+        "retain_days": int(updated["mqtt_log_retain_days"]),
+        "max_rows": int(updated["mqtt_log_max_rows"]),
+    }
+
+
+@app.get("/api/mqtt-log/topics")
+def mqtt_log_topics() -> dict:
+    return mqtt_log.query_topics()
+
+
+@app.get("/api/mqtt-log")
+def mqtt_log_list(
+    topic: str | None = None,
+    q: str | None = None,
+    start: str | None = None,
+    end: str | None = None,
+    correlation_id: str | None = None,
+    limit: int = 100,
+    offset: int = 0,
+) -> dict:
+    return mqtt_log.query_messages(*_mqtt_filters(topic, q, start, end, correlation_id), limit=limit, offset=offset)
+
+
+@app.get("/api/mqtt-log/export")
+def mqtt_log_export(
+    format: str = "jsonl",
+    topic: str | None = None,
+    q: str | None = None,
+    start: str | None = None,
+    end: str | None = None,
+    correlation_id: str | None = None,
+):
+    rows = mqtt_log.export_rows(format, *_mqtt_filters(topic, q, start, end, correlation_id))
+    if format == "csv":
+        buf = io.StringIO()
+        fields = [
+            "id",
+            "received_at",
+            "topic",
+            "qos",
+            "retain",
+            "payload_size",
+            "truncated",
+            "payload_base64",
+            "correlation_id",
+            "payload_text",
+        ]
+        writer = csv.DictWriter(buf, fieldnames=fields, extrasaction="ignore")
+        writer.writeheader()
+        writer.writerows(rows)
+        return Response(
+            content=buf.getvalue(),
+            media_type="text/csv",
+            headers={"Content-Disposition": "attachment; filename=mqtt-log.csv"},
+        )
+    if format != "jsonl":
+        raise HTTPException(400, "Export format must be csv or jsonl")
+    body = "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows)
+    return Response(
+        content=body,
+        media_type="application/x-ndjson",
+        headers={"Content-Disposition": "attachment; filename=mqtt-log.jsonl"},
+    )
+
+
+@app.get("/api/mqtt-log/stream")
+async def mqtt_log_stream():
+    loop = asyncio.get_running_loop()
+    events: asyncio.Queue = asyncio.Queue()
+
+    def push(row: dict) -> None:
+        loop.call_soon_threadsafe(events.put_nowait, row)
+
+    mqtt_log.listener.add_listener(push)
+
+    async def frames():
+        try:
+            yield ": listening\n\n"
+            while True:
+                row = await events.get()
+                yield f"data: {json.dumps(row, ensure_ascii=False)}\n\n"
+        finally:
+            mqtt_log.listener.remove_listener(push)
+
+    return StreamingResponse(frames(), media_type="text/event-stream", headers={"Cache-Control": "no-cache"})
 
 
 @app.get("/api/status")
@@ -667,6 +810,7 @@ def write_settings(body: SettingsPatch) -> dict:
         except Exception as exc:  # noqa: BLE001
             raise _translate(exc, current) from exc
     updated = db.update_settings(patch)
+    mqtt_log.listener.reconfigure()
     return db.public_settings(updated)
 
 
@@ -1337,6 +1481,7 @@ def push_config(body: ConnectIn) -> dict:
     }
     _validate_settings(patch)
     updated = db.update_settings(patch)
+    mqtt_log.listener.reconfigure()
     payload = _config_payload(updated)
     try:
         response = httpx.post(

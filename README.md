@@ -102,6 +102,16 @@ The page polls the Pi every few seconds. It shows connected or not connected, th
 
 Editing or importing SKUs marks the push state not pushed. Nothing is sent until you push. Do not use **Sync with Pi / WMS master** while vision-identify or the WMS is live on the same broker: that button publishes a full barcode sync on `WMS/asm/master/barcode`.
 
+## MQTT log
+
+The console on the Dell (`10.20.72.39` in this line, or whichever machine serves `:8080`) opens its own MQTT session to the broker saved on Connect (`10.20.21.15:1883`). The client id is `utm-console-log-<suffix>`, stored in the station database so it stays the same across restarts. It is not `utm-pi-agent` and it is not a WMS or ASM client. The session is clean, subscribes to `#` at QoS 0, and never publishes: no will message and no status topic.
+
+Messages are stored in `/data/station.db`: time in UTC with milliseconds, topic, QoS, retain, payload size, payload text (or base64 when the bytes are not UTF-8), a truncated flag above 64 KB, and the JSON `id` when the payload has one so an identify and its ack can be filtered together. The page keeps 30 days and at most 500000 rows unless you change that. Both are pruned in the background.
+
+If the broker refuses the connection or the `#` subscription (a common ACL limit on `asm-service`), the page shows **MQTT log not listening: …** and the table stays empty. There is no stand-in data. The broker user must be allowed to subscribe to `#` for the log to fill. Turning the listener off on the page disconnects without publishing.
+
+The table shows time in Asia/Kuala_Lumpur with milliseconds. Pause freezes the tail. A row opens the payload, with copy and **Show related** for the same correlation id. Export follows the current filter as CSV or JSONL.
+
 ## SKU database
 
 Products live in the console SQLite database, not on the Pi, until you push config. Import accepts:
