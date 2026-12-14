@@ -197,7 +197,7 @@ The palette is a near-neutral graphite stack. Chromatic colour is limited to har
 
 - **Hardware green** (`{colors.lamp-green}`): Armed live dot, the green lamp when it is on, a successful notice dot, and a ready model.
 - **Hardware amber** (`{colors.lamp-amber}`): UI-mode live dot, the amber lamp when it is on, and a model that is training.
-- **Hardware red** (`{colors.lamp-red}`): Live dot when the Pi is unreachable outside simulation, the red lamp when it is on, an error notice dot, and a failed model.
+- **Hardware red** (`{colors.lamp-red}`): Live dot when the Pi agent is not found, the red lamp when it is on, an error notice dot, and a failed model.
 
 ### Neutral
 
@@ -231,8 +231,8 @@ The palette is a near-neutral graphite stack. Chromatic colour is limited to har
 - **Wordmark** (weight 500, 15px, line-height 1.45): The "UTM station" name in the rail.
 - **Title** (weight 500, 14px, line-height 1.45): Page titles, section titles, table headers, and button labels. Same size as body.
 - **Body** (weight 400, 14px, line-height 1.45): Sentences, nav labels, and field values. Set on `body`.
-- **Label** (weight 400, 13px, line-height 1.45): Field labels, mode-segment labels, the demo chip, and secondary actions.
-- **Meta** (weight 400, 12px, line-height 1.45): Hints, empty-state asides, and the "Synthetic" caption.
+- **Label** (weight 400, 13px, line-height 1.45): Field labels, mode-segment labels, and secondary actions.
+- **Meta** (weight 400, 12px, line-height 1.45): Hints and empty-state warnings such as a missing camera or DHT11.
 - **Display** (IBM Plex Mono, weight 500, 32px, line-height 1, tabular numerals): The temperature and humidity pair.
 - **Telemetry** (IBM Plex Mono, weight 400, 14px, tabular numerals): Readings in the status bar, tables, and definition lists.
 - **Telemetry meta** (IBM Plex Mono, weight 400, 12px, tabular numerals): The rail address, the camera format line, detection labels, and log dumps.
@@ -251,7 +251,7 @@ The shell is a column below 768px and a row from 768px up. The rail is full widt
 
 Workspace grids use a 16px gap and stay one column until 1280px. Station then gives the camera the wide column (`minmax(0, 1.7fr)`) and the stacklight plus DHT11 chart a column at least 300px (`minmax(300px, 0.78fr)`). Capture uses 280px, a flexible frame, and 300px. Inference uses a wide form beside a column at least 280px. Connect splits about 1.15 to 0.95. Catalog, inference, and connect pages hold a 640px minimum height so the drawer and the benchmark column have a floor.
 
-The spacing rhythm is a 4px grid. The steps in use are 4, 8, 12, 16, 20, 24, and 32. 32px is the empty-state block padding. The demo chip is the exception, with 10px of horizontal padding.
+The spacing rhythm is a 4px grid. The steps in use are 4, 8, 12, 16, 20, 24, and 32. 32px is the empty-state block padding.
 
 ### Named Rules
 
@@ -286,10 +286,11 @@ Controls feel like machined keys: flat, hairline-edged, and quick. State changes
 - **Disabled:** A `.btn` at rest drops to 40% opacity and `not-allowed`. The fade is on the button class, not on every control.
 - **Focus:** A 1px focus-blue outline, 2px outside the control, on `:focus-visible`.
 
-### Chips
+### Empty states
 
-- **Style:** The demo chip is raised graphite, a hairline, 8px radius, 13px secondary text, and padding of 4px by 10px.
-- **State:** It appears in the status bar only while the run is simulated. A live run shows the word "Live" in telemetry mono instead, with no chip.
+- **Style:** 13px secondary text, left aligned in a panel and centered in an empty camera viewport. No chip, no icon, no second colour.
+- **Copy:** The sentence names the missing thing and, when it is known, the reason. Examples: `Pi agent not found at http://10.20.21.18:8090`, `Stacklight not found: RP1 gpiochip not found`, `DHT11 not found`, `Camera not found: /dev/video0`, `MQTT broker not reachable`, `Inference worker not found`.
+- **Controls:** Switches and buttons for that device are disabled at 40% opacity.
 
 ### Cards / Containers
 
@@ -308,12 +309,11 @@ Controls feel like machined keys: flat, hairline-edged, and quick. State changes
 
 ### Navigation
 
-- **Style:** A 36px row, 8px radius, 12px of horizontal padding, and 14px type. Inactive text is secondary and shifts to instrument white on hover, with no fill. Active is raised graphite and instrument white. The rail footer holds an "Operation" meta label and the demo/live segment.
+- **Style:** A 36px row, 8px radius, 12px of horizontal padding, and 14px type. Inactive text is secondary and shifts to instrument white on hover, with no fill. Active is raised graphite and instrument white.
 
 ### Segmented controls
 
-- **Camera mode:** A raised track, 8px radius, 4px padding. Each segment is 32px tall, 4px radius, 13px medium. The selected segment is instrument white with page-graphite text. This is the UI mode / Responder mode switch.
-- **Run mode:** A page-graphite track in the rail, same radii. The selected segment is raised graphite with instrument-white text. Labels are Demo and Live at 13px regular.
+- **Camera mode:** A raised track, 8px radius, 4px padding. Each segment is 32px tall, 4px radius, 13px medium. The selected segment is instrument white with page-graphite text. This is the UI mode / Responder mode switch. Both segments are disabled while the Pi agent is not found.
 
 ### Switch
 
@@ -324,8 +324,9 @@ Controls feel like machined keys: flat, hairline-edged, and quick. State changes
 
 ### Status bar
 
-- **Style:** 48px, hairline along the bottom, 16px gap. Leading is the 8px live dot and a mode label. Then mono temperature and humidity in secondary text. Trailing is a mono clock in muted text, then either the demo chip or the word Live.
-- **Live dot:** Green when the responder is armed, amber in UI mode, red when the Pi is unreachable and the run is not simulated. It pulses opacity from 1 to 0.4 over 1.8s. The pulse stops when reduced motion is requested.
+- **Style:** 48px, hairline along the bottom, 16px gap. Leading is the 8px live dot and a mode label. Then mono temperature and humidity in secondary text. Trailing is a mono clock in muted text. When the broker is down and the Pi is up, `MQTT broker not reachable` sits just before the clock.
+- **Live dot:** Green when the responder is armed, amber in UI mode, red when the Pi agent is not found. It pulses opacity from 1 to 0.4 over 1.8s. The pulse stops when reduced motion is requested.
+- **Missing sensors:** Temperature and humidity render as `--.-` and `--` until a real DHT11 sample arrives.
 
 ### Notices and model status
 
@@ -368,8 +369,8 @@ Controls feel like machined keys: flat, hairline-edged, and quick. State changes
 
 ### Do:
 
-- **Do** colour the 8px live dot green when the responder is armed, amber in UI mode, and red when the Pi is unreachable and the run is not simulated.
-- **Do** keep a demo run labeled "Demo simulation" in the status bar.
+- **Do** colour the 8px live dot green when the responder is armed, amber in UI mode, and red when the Pi agent is not found.
+- **Do** leave a missing device empty and name it in a sentence, and disable its controls.
 - **Do** use tabular numerals on every sensor, latency, count, timestamp, barcode, and address.
 - **Do** show a 1px focus-blue outline, 2px outside the control, on keyboard focus.
 - **Do** stop the live-dot pulse and the lamp flash when reduced motion is requested.

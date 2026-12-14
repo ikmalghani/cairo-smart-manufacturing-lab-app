@@ -1,9 +1,9 @@
 import { CartesianGrid, Legend, Line, LineChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import type { TelemetryPoint } from "../types";
 
-export function TelemetryChart({ history }: { history: TelemetryPoint[] }) {
+export function TelemetryChart({ history, empty }: { history: TelemetryPoint[]; empty?: string | null }) {
   if (history.length === 0) {
-    return <p className="py-8 text-secondary">Waiting for DHT11</p>;
+    return <p className="py-8 text-secondary">{empty || ""}</p>;
   }
   const data = history.map((point) => ({
     ...point,

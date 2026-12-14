@@ -21,7 +21,7 @@ Watch the shared camera, arm the responder, set the stacklight, read DHT11, trai
 
 ## Constraints
 
-Pinned design system in `references/tokens.md`. Demo simulation uses the same controls and is labeled in the status bar. No emoji. Sentence case.
+Pinned design system in `references/tokens.md`. A missing Pi, camera, stacklight, DHT11, broker, or inference worker is an empty state with a sentence-case warning. No emoji. Sentence case.
 
 ## Direction contract
 

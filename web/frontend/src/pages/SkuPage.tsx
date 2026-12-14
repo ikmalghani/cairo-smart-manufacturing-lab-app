@@ -1,5 +1,7 @@
 import { useEffect, useState } from "react";
+import { useOutletContext } from "react-router-dom";
 import { ApiError, createSku, deleteSku, exportSkus, importSkus, listSkus, syncSkus, updateSku } from "../api";
+import type { OutletContext } from "../components/Shell";
 import { Button, Field, ModelStatus, Notice, SelectInput, TextInput } from "../components/ui";
 import type { Sku } from "../types";
 
@@ -15,6 +17,7 @@ export function SkuPage() {
   const [syncText, setSyncText] = useState("");
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const { status } = useOutletContext<OutletContext>();
 
   async function reload(q = query) {
     const data = await listSkus(q);
@@ -96,7 +99,7 @@ export function SkuPage() {
     try {
       const result = await syncSkus();
       setSyncText(JSON.stringify(result.payload, null, 2));
-      setNotice(result.simulated ? "Simulated master sync" : "Master sync published");
+      setNotice(result.detail || "Master sync published");
     } catch (err) {
       setError(err instanceof Error ? err.message : "Sync failed");
     }
@@ -133,7 +136,7 @@ export function SkuPage() {
             onChange={(event) => onImport(event.target.files?.[0])}
           />
         </label>
-        <Button type="button" tone="quiet" onClick={onSync}>
+        <Button type="button" tone="quiet" onClick={onSync} disabled={!status?.pi_online}>
           Sync with Pi / WMS master
         </Button>
         <Button type="button" onClick={openNew}>

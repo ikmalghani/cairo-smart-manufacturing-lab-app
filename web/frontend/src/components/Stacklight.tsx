@@ -13,10 +13,14 @@ export function StacklightPanel({
   lamps,
   mode,
   onChanged,
+  disabled = false,
+  warning = null,
 }: {
   lamps: Lamps;
   mode: "ui" | "responder";
   onChanged: () => Promise<void>;
+  disabled?: boolean;
+  warning?: string | null;
 }) {
   const [flash, setFlash] = useState(false);
   const [pending, setPending] = useState(false);
@@ -52,8 +56,9 @@ export function StacklightPanel({
     <section className="panel p-4">
       <div className="mb-4 flex items-baseline justify-between gap-3">
         <h2 className="font-medium">Stacklight</h2>
-        <span className="text-[13px] text-secondary">{mode === "responder" ? "Armed" : "Idle"}</span>
+        <span className="text-[13px] text-secondary">{warning ? "Unavailable" : mode === "responder" ? "Armed" : "Idle"}</span>
       </div>
+      {warning ? <p className="mb-4 text-[13px] text-secondary">{warning}</p> : null}
       <div className="flex gap-5">
         <div className="flex w-16 shrink-0 flex-col items-center">
           <div className="flex w-full flex-col items-center gap-2 rounded-[16px] border border-[rgba(237,237,237,0.08)] bg-sidebar px-2 py-3">
@@ -90,19 +95,20 @@ export function StacklightPanel({
               <Switch
                 on={Boolean(lamps[lamp.key])}
                 label={`${lamp.label} lamp`}
+                disabled={disabled}
                 onChange={(next) => toggle(lamp.key as "red" | "amber" | "green", next)}
               />
             </div>
           ))}
           <div className="flex items-center justify-between gap-3">
             <span className="text-secondary">Buzzer</span>
-            <Switch on={lamps.buzzer} label="Buzzer" onChange={(next) => toggle("buzzer", next)} />
+            <Switch on={lamps.buzzer} label="Buzzer" disabled={disabled} onChange={(next) => toggle("buzzer", next)} />
           </div>
           <div className="mt-2 flex gap-2">
-            <Button type="button" tone="quiet" onClick={blink} disabled={pending}>
+            <Button type="button" tone="quiet" onClick={blink} disabled={pending || disabled}>
               Blink
             </Button>
-            <Button type="button" tone="quiet" onClick={allOff} disabled={pending}>
+            <Button type="button" tone="quiet" onClick={allOff} disabled={pending || disabled}>
               All off
             </Button>
           </div>

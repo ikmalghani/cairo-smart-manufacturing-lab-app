@@ -122,7 +122,7 @@
       },
       "label": {
         "displayName": "Label",
-        "purpose": "Field labels, segment labels, the demo chip, and text actions. IBM Plex Sans 13px, weight 400, line-height 1.45."
+        "purpose": "Field labels, segment labels, and text actions. IBM Plex Sans 13px, weight 400, line-height 1.45."
       },
       "meta": {
         "displayName": "Meta",
@@ -237,8 +237,8 @@
       "name": "Status bar",
       "kind": "custom",
       "refersTo": "chip",
-      "description": "Live dot, mode label, mono readings, and the demo chip.",
-      "html": "<header class=\"ds-status\"><span class=\"ds-live-dot\"></span><span>Responder armed</span><span class=\"ds-num\">22.4 °C</span><span class=\"ds-num\">48 %RH</span><span class=\"ds-status-end\"><span class=\"ds-clock\">15:04:12</span><span class=\"ds-chip\">Demo simulation</span></span></header>",
+      "description": "Live dot, mode label, mono readings, and the clock.",
+      "html": "<header class=\"ds-status\"><span class=\"ds-live-dot\"></span><span>Responder armed</span><span class=\"ds-num\">22.4 °C</span><span class=\"ds-num\">48 %RH</span><span class=\"ds-status-end\"><span class=\"ds-clock\">15:04:12</span></span></header>",
       "css": ".ds-status { display: flex; align-items: center; gap: 16px; height: 48px; padding: 0 24px; background: #141415; color: #ededed; border-bottom: 1px solid rgba(237, 237, 237, 0.08); font-family: \"IBM Plex Sans\", Geist, ui-sans-serif, system-ui, sans-serif; font-size: 14px; } .ds-live-dot { width: 8px; height: 8px; border-radius: 999px; background: #4cc38a; animation: ds-live-dot 1.8s cubic-bezier(0.22, 1, 0.36, 1) infinite; } .ds-num { color: #a1a1a6; font-family: \"IBM Plex Mono\", ui-monospace, monospace; font-variant-numeric: tabular-nums; } .ds-status-end { margin-left: auto; display: flex; align-items: center; gap: 12px; } .ds-clock { color: #85858b; font-family: \"IBM Plex Mono\", ui-monospace, monospace; font-variant-numeric: tabular-nums; } .ds-chip { border: 1px solid rgba(237, 237, 237, 0.08); border-radius: 8px; background: #232325; color: #a1a1a6; padding: 4px 10px; font-size: 13px; } @keyframes ds-live-dot { 0%, 100% { opacity: 1; } 50% { opacity: 0.4; } }"
     },
     {
@@ -308,8 +308,8 @@
       }
     ],
     "dos": [
-      "Do colour the 8px live dot green when the responder is armed, amber in UI mode, and red when the Pi is unreachable and the run is not simulated.",
-      "Do keep a demo run labeled \"Demo simulation\" in the status bar.",
+      "Do colour the 8px live dot green when the responder is armed, amber in UI mode, and red when the Pi agent is not found.",
+      "Do leave a missing device empty, name it in a sentence, and disable its controls.",
       "Do use tabular numerals on every sensor, latency, count, timestamp, barcode, and address.",
       "Do show a 1px focus-blue outline, 2px outside the control, on keyboard focus.",
       "Do stop the live-dot pulse and the lamp flash when reduced motion is requested."

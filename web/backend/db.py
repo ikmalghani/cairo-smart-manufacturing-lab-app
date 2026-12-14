@@ -6,14 +6,13 @@ import json
 import os
 import sqlite3
 import threading
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 
 DATA_DIR = Path(os.environ.get("DATA_DIR", Path(__file__).resolve().parent.parent / "data"))
 DB_PATH = Path(os.environ.get("STATION_DB", DATA_DIR / "station.db"))
 
 DEFAULTS: dict[str, object] = {
-    "run_mode": "demo",
     "station_mode": "ui",
     "pi_host": "10.20.21.18",
     "pi_port": 8090,
@@ -36,18 +35,7 @@ DEFAULTS: dict[str, object] = {
     "inference_conf": 0.40,
     "inference_timeout_ms": 2500,
     "inference_fallback": True,
-    "stack_red": False,
-    "stack_amber": True,
-    "stack_green": False,
-    "stack_buzzer": False,
 }
-
-SEED_SKUS = [
-    ("UTM-MAIL-300", "Mailer carton 300", "9551003000018", "CTN"),
-    ("UTM-POLY-A5", "Poly mailer A5", "9551003000025", "EA"),
-    ("UTM-TAPE-48", "Packing tape 48 mm", "9551003000032", "RL"),
-    ("UTM-VOID-200", "Void fill 200", "9551003000049", "PK"),
-]
 
 _lock = threading.RLock()
 _init_lock = threading.Lock()
@@ -111,16 +99,14 @@ def init(conn: sqlite3.Connection) -> None:
             id INTEGER PRIMARY KEY,
             ts TEXT NOT NULL,
             temp_c REAL NOT NULL,
-            humidity REAL NOT NULL,
-            simulated INTEGER NOT NULL
+            humidity REAL NOT NULL
         );
         CREATE TABLE IF NOT EXISTS trials (
             id INTEGER PRIMARY KEY,
             ts TEXT NOT NULL,
             request TEXT NOT NULL,
             response TEXT NOT NULL,
-            latency_ms REAL,
-            simulated INTEGER NOT NULL
+            latency_ms REAL
         );
         CREATE TABLE IF NOT EXISTS train_jobs (
             id INTEGER PRIMARY KEY,
@@ -135,33 +121,18 @@ def init(conn: sqlite3.Connection) -> None:
         CREATE INDEX IF NOT EXISTS idx_samples_sku ON samples(sku_id);
         """
     )
-    count = conn.execute("SELECT COUNT(*) AS n FROM skus").fetchone()["n"]
-    if count == 0:
-        ts = now_iso()
-        conn.executemany(
-            "INSERT INTO skus (sku, name, barcode, uom, model_status, created_at, updated_at) VALUES (?, ?, ?, ?, 'untrained', ?, ?)",
-            [(sku, name, barcode, uom, ts, ts) for sku, name, barcode, uom in SEED_SKUS],
-        )
-    tele = conn.execute("SELECT COUNT(*) AS n FROM telemetry").fetchone()["n"]
-    if tele == 0:
-        _seed_telemetry(conn)
+    _drop_synthetic_column(conn, "telemetry")
+    _drop_synthetic_column(conn, "trials")
     conn.commit()
 
 
-def _seed_telemetry(conn: sqlite3.Connection) -> None:
-    start = datetime.now(timezone.utc) - timedelta(minutes=24)
-    rows = []
-    temp = 24.1
-    hum = 48.5
-    for i in range(48):
-        ts = (start + timedelta(seconds=30 * i)).isoformat(timespec="seconds")
-        temp = max(22.4, min(26.2, temp + ((i % 5) - 2) * 0.06))
-        hum = max(42.0, min(58.0, hum + ((i % 7) - 3) * 0.15))
-        rows.append((ts, round(temp, 2), round(hum, 1), 1))
-    conn.executemany(
-        "INSERT INTO telemetry (ts, temp_c, humidity, simulated) VALUES (?, ?, ?, ?)",
-        rows,
-    )
+def _drop_synthetic_column(conn: sqlite3.Connection, table: str) -> None:
+    """Drop the legacy integer flag column and delete the rows it marked as not measured."""
+    cols = [row[1] for row in conn.execute(f"PRAGMA table_info({table})")]
+    if "simulated" not in cols:
+        return
+    conn.execute(f"DELETE FROM {table} WHERE simulated = 1")
+    conn.execute(f"ALTER TABLE {table} DROP COLUMN simulated")
 
 
 def get_settings() -> dict:
@@ -201,10 +172,3 @@ def public_settings(settings: dict | None = None) -> dict:
     return src
 
 
-def lamps_from(settings: dict) -> dict:
-    return {
-        "red": bool(settings["stack_red"]),
-        "amber": bool(settings["stack_amber"]),
-        "green": bool(settings["stack_green"]),
-        "buzzer": bool(settings["stack_buzzer"]),
-    }

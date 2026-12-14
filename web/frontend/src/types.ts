@@ -1,4 +1,3 @@
-export type RunMode = "demo" | "live";
 export type StationMode = "ui" | "responder";
 
 export type Stacklight = {
@@ -7,31 +6,38 @@ export type Stacklight = {
   green: boolean;
   buzzer: boolean;
   blinking?: boolean;
+  available?: boolean;
+  backend?: string | null;
+  error?: string | null;
+  chip?: string | null;
 };
 
 export type Detection = {
   label: string;
   conf: number;
   bbox: number[];
-  simulated?: boolean;
 };
 
 export type Status = {
-  run_mode: RunMode;
   station_mode: StationMode;
-  simulated: boolean;
   stacklight: Stacklight;
-  telemetry: { temp_c: number; humidity: number; ts: string; simulated: boolean } | null;
+  telemetry: { temp_c: number; humidity: number; ts: string } | null;
   pi_host: string;
   pi_port: number;
-  inference_mode: "local" | "remote";
+  pi_url: string;
+  pi_online: boolean;
   pi_error: string | null;
+  camera_error: string | null;
+  dht_error: string | null;
+  mqtt_connected: boolean;
+  mqtt_error: string | null;
+  inference_mode: "local" | "remote";
+  inference_error: string | null;
   detection: Detection | null;
   server_time: string;
 };
 
 export type Settings = {
-  run_mode: RunMode;
   station_mode: StationMode;
   pi_host: string;
   pi_port: number;
@@ -78,19 +84,16 @@ export type TelemetryPoint = {
   ts: string;
   temp_c: number;
   humidity: number;
-  simulated?: number | boolean;
 };
 
 export type TrainStatus = {
   status: string;
   progress: number;
   log: string;
-  simulated?: boolean;
 };
 
 export type Benchmark = {
   ok: boolean;
-  simulated: boolean;
   path: string;
   status: string;
   device: string | null;
@@ -101,11 +104,11 @@ export type Benchmark = {
   detections: Detection[];
   fallback: boolean;
   fell_back: boolean;
+  error?: string | null;
 };
 
 export type PiTest = {
   ok: boolean;
-  simulated: boolean;
   host: string;
   port: number;
   detail: string;
@@ -115,7 +118,6 @@ export type PiTest = {
 
 export type BrokerTest = {
   ok: boolean;
-  simulated: boolean;
   host: string;
   port: number;
   detail: string;

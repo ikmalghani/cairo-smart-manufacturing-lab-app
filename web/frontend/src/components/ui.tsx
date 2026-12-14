@@ -38,10 +38,12 @@ export function Switch({
   on,
   label,
   onChange,
+  disabled = false,
 }: {
   on: boolean;
   label: string;
   onChange: (next: boolean) => void;
+  disabled?: boolean;
 }) {
   return (
     <button
@@ -49,8 +51,9 @@ export function Switch({
       role="switch"
       aria-checked={on}
       aria-label={label}
+      disabled={disabled}
       onClick={() => onChange(!on)}
-      className={`press relative h-5 w-9 shrink-0 rounded-[8px] border border-[rgba(237,237,237,0.08)] ${on ? "bg-ink" : "bg-raised"}`}
+      className={`press relative h-5 w-9 shrink-0 rounded-[8px] border border-[rgba(237,237,237,0.08)] disabled:cursor-not-allowed disabled:opacity-40 ${on ? "bg-ink" : "bg-raised"}`}
     >
       <span
         className={`absolute top-[3px] h-3 w-3 rounded-[4px] ${on ? "left-4 bg-page" : "left-[3px] bg-secondary"}`}

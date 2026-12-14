@@ -4,7 +4,7 @@ LAN workstation for the UTM Raspberry Pi sorting station. Three services, three 
 
 This repository is meant to run with Docker Compose on your own network. It is not a hosted app.
 
-Demo simulation is on by default, so every screen works before a Pi or broker is plugged in. The status bar reads **Demo simulation** until you switch Operation to **Live**.
+The console only shows measurements from the Pi, the broker, and the inference worker. When one of those is missing, the screen stays empty and names what was not found. Nothing in this stack is installed or edited on the Pi host, the WMS broker, or the existing vision-identify service.
 
 ## Layout
 
@@ -26,18 +26,12 @@ docker compose up -d --build
 
 Open `http://<this-machine>:8080`.
 
-The first run is in demo mode:
-
-- The camera is a synthetic benchtop frame, labeled in the viewport.
-- Stacklight, DHT11 history, training logs, NOREAD dry-runs, and the inference benchmark all run locally.
-- Connect tests report a simulated handshake when the real host is unreachable.
-
-Switch **Operation** to **Live** in the sidebar when the Pi agent is reachable. Then set the Pi and broker on the Connect page and use **Push config to Pi**.
+Until the Pi agent answers, the status bar reads **Pi agent not found at http://&lt;host&gt;:&lt;port&gt;**. Camera, stacklight, and DHT11 controls stay disabled. Set the Pi and broker on the Connect page and use **Push config to Pi** once the agent is up.
 
 ### What each page does
 
 - **Station** watches the shared camera, switches **UI mode** and **Responder mode**, drives the stacklight, and plots DHT11 temperature and humidity on one chart.
-- **Capture & train** picks or creates a SKU, snaps a frame, marks it with two clicks, and starts YOLOv8n training. **Simulate NOREAD** shows the ack that would be published.
+- **Capture & train** picks or creates a SKU, snaps a frame from the Pi camera, marks it with two clicks, and starts YOLOv8n training. Snap stays disabled until `/dev/video0` is open. Real NOREAD requests still arrive on the broker; the console does not invent them.
 - **SKU database** is the barcode catalog: search, add, edit, delete, JSON import and export, and **Sync with Pi / WMS master**. The sync body is `{id, syncType, barcodes:[{sku, uom, barcode, qtyPerUom}]}`.
 - **Inference** selects local weights on the Pi (`/opt/vision-identify/models/detector.pt`) or a remote worker URL. Confidence defaults to `0.40`. Timeout defaults to `2500` ms so the call stays inside the WMS 5 second NOREAD window. Fallback to the Pi is on by default. **Test connection and benchmark** reports device, model, and round-trip latency.
 - **Connect** stores the Pi agent (`10.20.21.18:8090`) and the WMS broker (`10.20.21.15:1883`, user `asm-service`). The password field starts empty.
@@ -65,18 +59,44 @@ cd pi-agent
 docker compose -f docker-compose.pi.yml up -d --build
 ```
 
-The compose file uses host networking, so the API is `http://<pi>:8090`. It expects `/dev/video0` and reads DHT11 from `/sys/bus/iio/devices/iio:device*/in_temp_input` and `in_humidityrelative_input` (milli-units divided by 1000, with a short retry). If those paths are missing it tries the `dht11` CLI, then a labeled mock.
+The compose file uses host networking and `privileged: true`, so the API is `http://<pi>:8090` and the container can see the host's `/dev/gpiochip*` and `/dev/video0` without installing anything on the Pi. A missing camera does not stop the container: capabilities report `Camera not found: /dev/video0`.
 
-Stacklight outputs are active-low GPIO:
+DHT11 is read from `/sys/bus/iio/devices/iio:device*/in_temp_input` and `in_humidityrelative_input` (milli-units divided by 1000, with a short retry). The compose file bind-mounts that sysfs tree read-only. If those files are missing and a host `dht11` binary is not on `PATH` inside the container, capabilities report `DHT11 not found` and the chart stays empty.
 
-| Lamp | BCM pin |
+Stacklight outputs are active-low GPIO (drive the line low to turn the lamp on):
+
+| Lamp | BCM line on the RP1 gpiochip |
 | --- | --- |
 | Red | 7 |
 | Amber | 8 |
 | Green | 25 |
 | Buzzer | 16 |
 
-The agent calls `stacklight <name> on|off` when that CLI exists, otherwise `pinctrl set <pin> op dl|dh`. Off the Pi, both calls are skipped and the lamp state stays in memory.
+The agent selects the gpiochip by label, not by number. On current kernels that is `/dev/gpiochip0` labelled `pinctrl-rp1`; on older kernels it is `/dev/gpiochip4` with the same label. It requests the four lines with the kernel GPIO character device v2 (the libgpiod 2 ioctl ABI) as consumer `utm-pi-agent`, logical active meaning lamp on. If the `gpiod` Python module is installed in the image it is used and reported as backend `gpiod`; otherwise the same ioctl path is reported as `gpiochip`.
+
+Lines are taken only when they are free. If another process already holds them, capabilities and `/health` report `Stacklight not found: GPIO lines busy (held by <consumer>)` and the console switches stay disabled. Stopping the container closes the request so the host `stacklight` CLI and vision-identify can use the pins again. The agent does not edit `/etc/stacklight/gpio.conf`, the host CLI, or the vision-identify unit.
+
+If no RP1 chip is visible, and a `stacklight` or `pinctrl` binary happens to be on `PATH` inside the container, those are optional fallbacks. The host CLI form is `stacklight on|off <name>` (and `stacklight set <name> 0|1` for the same logical level). `pinctrl` stays `pinctrl set <pin> op dl|dh`.
+
+Check the backend from the Pi:
+
+```bash
+curl -s http://127.0.0.1:8090/health
+curl -s http://127.0.0.1:8090/api/capabilities
+```
+
+`gpio_stacklight` is true and `stacklight_backend` is `gpiochip` or `gpiod` when the lines were claimed. `stacklight_chip` is the path that was opened. A failure leaves `stacklight_error` set to the reason (permission denied, chip not found, or lines busy).
+
+Turn the red lamp on, then all lamps off:
+
+```bash
+curl -s -X POST http://127.0.0.1:8090/api/stacklight \
+  -H 'Content-Type: application/json' \
+  -d '{"red": true}'
+curl -s -X POST http://127.0.0.1:8090/api/stacklight/off
+```
+
+The MQTT client id is `utm-pi-agent`, so this process does not take over another client's session on `10.20.21.15:1883`. It still subscribes to the existing identify topics. In UI mode it does not answer NOREAD messages.
 
 Build a smaller image without the YOLOv8 wheels:
 
@@ -157,4 +177,22 @@ Point the console's remote URL at `http://<worker>:8095`.
 
 The LAN is treated as trusted: the console reaches the Pi and the broker over the addresses you save. Leave the Pi API token empty only on a network you control, or set a token on Connect and push it.
 
-Demo frames, demo detections, and demo broker results are marked synthetic in the interface. They are not measurements from the line.
+Redeploy the Pi agent after pulling this change:
+
+```bash
+cd pi-agent
+docker compose -f docker-compose.pi.yml up -d --build
+```
+
+Redeploy the console from the repository root:
+
+```bash
+docker compose up -d --build
+```
+
+The inference worker, when you use one, is unchanged in how you start it:
+
+```bash
+cd inference-worker
+docker compose -f docker-compose.worker.yml up -d --build
+```

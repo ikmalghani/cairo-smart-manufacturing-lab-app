@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type MouseEvent } from "react";
+import { useOutletContext } from "react-router-dom";
 import {
   ApiError,
   captureFrame,
@@ -7,10 +8,10 @@ import {
   listSamples,
   listSkus,
   saveBBox,
-  simulateNoread,
   startTrain,
   trainStatus,
 } from "../api";
+import type { OutletContext } from "../components/Shell";
 import { Button, Field, Notice, SelectInput, TextInput } from "../components/ui";
 import type { Sample, Sku, TrainStatus } from "../types";
 
@@ -25,10 +26,10 @@ export function CapturePage() {
   const [first, setFirst] = useState<Point | null>(null);
   const [hover, setHover] = useState<Point | null>(null);
   const [train, setTrain] = useState<TrainStatus | null>(null);
-  const [ack, setAck] = useState<string>("");
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const { status } = useOutletContext<OutletContext>();
   const stageRef = useRef<HTMLDivElement>(null);
   const imgRef = useRef<HTMLImageElement>(null);
   const [fit, setFit] = useState({ left: 0, top: 0, width: 0, height: 0 });
@@ -173,20 +174,6 @@ export function CapturePage() {
     }
   }
 
-  async function onSimulate() {
-    setBusy(true);
-    setError(null);
-    try {
-      const result = await simulateNoread(skuId ?? undefined);
-      setAck(JSON.stringify(result.ack, null, 2));
-      setMessage(`${result.device} · ${result.latency_ms.toFixed(0)} ms · ${result.topic}`);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Dry-run failed");
-    } finally {
-      setBusy(false);
-    }
-  }
-
   const previewBox = (() => {
     if (first && hover) {
       return [Math.min(first.x, hover.x), Math.min(first.y, hover.y), Math.max(first.x, hover.x), Math.max(first.y, hover.y)];
@@ -229,15 +216,14 @@ export function CapturePage() {
         <Button type="button" onClick={onCreate} disabled={busy || !draft.sku || !draft.name || !draft.barcode}>
           Create SKU
         </Button>
-        <Button type="button" tone="quiet" onClick={onSnap} disabled={busy || skuId == null}>
+        <Button type="button" tone="quiet" onClick={onSnap} disabled={busy || skuId == null || !status?.pi_online || Boolean(status?.camera_error)}>
           Snap frame
         </Button>
-        <Button type="button" tone="quiet" onClick={onSimulate} disabled={busy}>
-          Simulate NOREAD
-        </Button>
+        {status?.camera_error || status?.pi_error ? (
+          <Notice tone="err">{status.camera_error || status.pi_error}</Notice>
+        ) : null}
         {message ? <Notice tone="ok">{message}</Notice> : null}
         {error ? <Notice tone="err">{error}</Notice> : null}
-        {ack ? <pre className="num max-h-40 overflow-auto whitespace-pre-wrap text-[12px] text-secondary">{ack}</pre> : null}
       </section>
 
       <section className="panel flex flex-col overflow-hidden">
@@ -270,6 +256,10 @@ export function CapturePage() {
                 ) : null}
               </div>
             </>
+          ) : !status?.pi_online || status.camera_error ? (
+            <div className="flex h-full w-full items-center justify-center px-8 text-center text-[13px] text-secondary">
+              {status?.camera_error || status?.pi_error || ""}
+            </div>
           ) : (
             <img src="/api/camera/stream" alt="Live camera preview" className="h-full w-full object-contain" />
           )}
@@ -297,9 +287,23 @@ export function CapturePage() {
         </div>
         <div className="mt-auto flex flex-col gap-3">
           <p className="text-[13px] text-secondary">Trains one YOLOv8n from every annotated SKU</p>
-          <Button type="button" onClick={onTrain} disabled={busy || train?.status === "running"}>
+          <Button
+            type="button"
+            onClick={onTrain}
+            disabled={
+              busy ||
+              train?.status === "running" ||
+              (status?.inference_mode === "remote" ? Boolean(status?.inference_error) : !status?.pi_online)
+            }
+          >
             Train YOLOv8n
           </Button>
+          {status?.inference_mode === "remote" && status.inference_error ? (
+            <p className="text-[13px] text-secondary">{status.inference_error}</p>
+          ) : null}
+          {status?.inference_mode !== "remote" && status?.pi_error ? (
+            <p className="text-[13px] text-secondary">{status.pi_error}</p>
+          ) : null}
           <div className="h-1 overflow-hidden rounded-[4px] bg-raised">
             <div className="h-full bg-ink" style={{ width: `${Math.round((train?.progress ?? 0) * 100)}%`, transition: "width 150ms cubic-bezier(0.22, 1, 0.36, 1)" }} />
           </div>

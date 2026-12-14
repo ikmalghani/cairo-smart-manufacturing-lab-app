@@ -1,5 +1,7 @@
 import { useEffect, useState } from "react";
+import { useOutletContext } from "react-router-dom";
 import { benchmark, getSettings, saveInference } from "../api";
+import type { OutletContext } from "../components/Shell";
 import { Button, Field, Notice, Switch, TextInput } from "../components/ui";
 import type { Benchmark } from "../types";
 
@@ -14,6 +16,7 @@ export function InferencePage() {
   const [result, setResult] = useState<Benchmark | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const { status } = useOutletContext<OutletContext>();
 
   useEffect(() => {
     getSettings()
@@ -115,6 +118,8 @@ export function InferencePage() {
           <span>Fallback to Pi on timeout or error</span>
           <Switch on={fallback} label="Fallback to Pi" onChange={setFallback} />
         </div>
+        {mode === "remote" && status?.inference_error ? <Notice tone="err">{status.inference_error}</Notice> : null}
+        {mode === "local" && status?.pi_error ? <Notice tone="err">{status.pi_error}</Notice> : null}
         {error ? <Notice tone="err">{error}</Notice> : null}
         <div className="flex gap-2">
           <Button type="button" tone="quiet" onClick={onSave} disabled={busy}>
@@ -134,7 +139,7 @@ export function InferencePage() {
                 {result.latency_ms.toFixed(0)}
                 <span className="ml-2 text-[16px] font-normal text-secondary">ms</span>
               </div>
-              <p className="mt-3 text-secondary">{result.simulated ? "Synthetic round trip" : "Measured round trip"}</p>
+              <p className="mt-3 text-secondary">{result.error || "Measured round trip"}</p>
             </div>
             <dl className="grid grid-cols-[120px_minmax(0,1fr)] gap-y-3 text-[13px]">
               <dt className="text-secondary">Status</dt>

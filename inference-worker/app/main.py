@@ -147,12 +147,7 @@ def _train(job_id: str, raw: bytes) -> None:
         try:
             from ultralytics import YOLO
         except Exception:
-            for epoch in range(1, 4):
-                _log(job_id, f"epoch {epoch}/3  ultralytics not installed, simulated step", epoch / 3, "running")
-                time.sleep(0.2)
-            _log(job_id, "Simulated training finished. Install ultralytics to write detector.pt", 1, "done")
-            with _lock:
-                _jobs[job_id]["simulated"] = True
+            _log(job_id, "Ultralytics is not installed", 1, "failed")
             return
         names = {index: name for index, name in enumerate(classes)}
         yaml_path = work / "data.yaml"
@@ -212,7 +207,6 @@ async def train(dataset: UploadFile = File(...)) -> dict:
             "progress": 0,
             "log": "",
             "classes": [],
-            "simulated": False,
         }
     threading.Thread(target=_train, args=(job_id, raw), daemon=True).start()
     return {"job_id": job_id, "status": "queued"}

@@ -32,7 +32,7 @@ export function StationPage() {
       stop = true;
       window.clearInterval(id);
     };
-  }, [status?.run_mode]);
+  }, [status?.pi_online]);
 
   async function choose(mode: "ui" | "responder") {
     setBusy(true);
@@ -45,9 +45,13 @@ export function StationPage() {
   }
 
   const mode = status?.station_mode ?? "ui";
-  const lamps = status?.stacklight ?? { red: false, amber: true, green: false, buzzer: false };
+  const lamps = status?.stacklight ?? { red: false, amber: false, green: false, buzzer: false, available: false };
   const temp = status?.telemetry?.temp_c;
   const hum = status?.telemetry?.humidity;
+  const cameraError = status?.camera_error ?? status?.pi_error ?? null;
+  const stackWarning = lamps.error ?? status?.pi_error ?? null;
+  const dhtWarning = status?.dht_error ?? status?.pi_error ?? null;
+  const piOnline = status?.pi_online ?? false;
 
   return (
     <div className="grid grid-cols-1 items-start gap-4 xl:grid-cols-[minmax(0,1.7fr)_minmax(300px,0.78fr)]">
@@ -55,12 +59,12 @@ export function StationPage() {
         <div className="flex flex-wrap items-center gap-3 border-b border-[rgba(237,237,237,0.08)] px-4 py-3">
           <div className="min-w-0">
             <h1 className="font-medium">Live camera</h1>
-            <p className="num text-[12px] text-muted">1280×720 MJPG{status?.simulated ? " · Synthetic frame" : ""}</p>
+            <p className="num text-[12px] text-muted">{cameraError ? cameraError : "1280×720 MJPG"}</p>
           </div>
           <div className="ml-auto flex rounded-[8px] bg-raised p-1" role="group" aria-label="Camera mode">
             <button
               type="button"
-              disabled={busy}
+              disabled={busy || !piOnline}
               aria-pressed={mode === "ui"}
               onClick={() => choose("ui")}
               className={`press h-8 rounded-[4px] px-4 text-[13px] font-medium ${mode === "ui" ? "bg-ink text-page" : "text-secondary"}`}
@@ -69,7 +73,7 @@ export function StationPage() {
             </button>
             <button
               type="button"
-              disabled={busy}
+              disabled={busy || !piOnline}
               aria-pressed={mode === "responder"}
               onClick={() => choose("responder")}
               className={`press h-8 rounded-[4px] px-4 text-[13px] font-medium ${mode === "responder" ? "bg-ink text-page" : "text-secondary"}`}
@@ -80,16 +84,22 @@ export function StationPage() {
         </div>
         <div className="relative aspect-video w-full">
           <div className="absolute inset-0">
-            <FrameViewport src="/api/camera/stream" detections={detections} />
+            <FrameViewport src={status && !cameraError ? "/api/camera/stream" : null} detections={detections} empty={cameraError} />
           </div>
         </div>
       </section>
       <div className="flex min-h-0 flex-col gap-4">
-        <StacklightPanel lamps={lamps} mode={mode} onChanged={refresh} />
+        <StacklightPanel
+          lamps={lamps}
+          mode={mode}
+          onChanged={refresh}
+          disabled={!status || !lamps.available}
+          warning={!status || lamps.available ? null : stackWarning || "Stacklight not found"}
+        />
         <section className="panel flex min-h-[280px] flex-1 flex-col p-4">
           <div className="mb-4 flex items-baseline justify-between">
             <h2 className="font-medium">DHT11</h2>
-            {status?.simulated ? <span className="text-[12px] text-muted">Synthetic</span> : null}
+            {dhtWarning ? <span className="text-[12px] text-muted">{dhtWarning}</span> : null}
           </div>
           <div className="mb-4 flex items-end justify-between gap-6">
             <div>
@@ -102,7 +112,7 @@ export function StationPage() {
             </div>
           </div>
           <div className="min-h-0 flex-1">
-            <TelemetryChart history={history} />
+            <TelemetryChart history={status && !dhtWarning ? history : []} empty={status ? dhtWarning || "DHT11 not found" : ""} />
           </div>
         </section>
       </div>

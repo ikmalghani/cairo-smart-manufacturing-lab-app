@@ -66,32 +66,72 @@ def startup() -> None:
     _load_config()
     grabber.start()
     responder.start()
-    stack.mirror_mode(grabber.mode, False)
+    if stack.available:
+        stack.mirror_mode(grabber.mode, False)
+
+
+@app.on_event("shutdown")
+def shutdown() -> None:
+    grabber.stop()
+    stack.close()
+
+
+def _camera_error() -> str | None:
+    if grabber.using_device:
+        return None
+    return grabber.error or "Camera not found: /dev/video0"
 
 
 @app.get("/health")
 def health() -> dict:
-    return {"ok": True, "service": "utm-pi-agent", "mode": grabber.mode}
+    reading = dht.read()
+    lamps = stack.snapshot()
+    return {
+        "ok": True,
+        "service": "utm-pi-agent",
+        "mode": grabber.mode,
+        "camera": grabber.using_device,
+        "camera_error": _camera_error(),
+        "gpio_stacklight": lamps["available"],
+        "stacklight_backend": lamps["backend"],
+        "stacklight_error": lamps["error"],
+        "stacklight_chip": lamps["chip"],
+        "dht11": reading.get("error") is None and reading.get("temp_c") is not None,
+        "dht_backend": dht.backend,
+        "dht_error": reading.get("error"),
+        "mqtt_connected": responder.connected,
+        "mqtt_error": None if responder.connected else "MQTT broker not reachable",
+    }
 
 
 @app.get("/api/capabilities")
 def capabilities(authorization: str | None = Header(default=None)) -> dict:
     _auth(authorization)
     reading = dht.read()
+    lamps = stack.snapshot()
+    dht_ok = reading.get("error") is None and reading.get("temp_c") is not None
     return {
         "camera": grabber.using_device,
         "camera_held": grabber.held,
+        "camera_error": _camera_error(),
         "device": "/dev/video0",
         "resolution": "1280x720",
         "format": "MJPG",
         "fps": 30,
-        "gpio_stacklight": stack.backend != "mock",
-        "stacklight_backend": stack.backend,
-        "dht11": dht.backend != "mock",
+        "gpio_stacklight": lamps["available"],
+        "stacklight_backend": lamps["backend"],
+        "stacklight_error": lamps["error"],
+        "stacklight_chip": lamps["chip"],
+        "stacklight": lamps,
+        "dht11": dht_ok,
         "dht_backend": dht.backend,
-        "dht_simulated": reading["simulated"],
+        "dht_error": None if dht_ok else "DHT11 not found",
+        "telemetry": None
+        if not dht_ok
+        else {"temp_c": reading["temp_c"], "humidity": reading["humidity"], "source": reading.get("source")},
         "mode": grabber.mode,
         "mqtt_connected": responder.connected,
+        "mqtt_error": None if responder.connected else "MQTT broker not reachable",
         "releases": grabber.releases,
     }
 
@@ -100,17 +140,24 @@ def capabilities(authorization: str | None = Header(default=None)) -> dict:
 def snapshot(authorization: str | None = Header(default=None)) -> Response:
     _auth(authorization)
     frame, _bbox = grabber.latest()
+    if not frame:
+        raise HTTPException(503, _camera_error() or "Camera not found: /dev/video0")
     return Response(content=frame, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
 
 
 @app.get("/api/camera/stream")
 async def stream(authorization: str | None = Header(default=None)):
     _auth(authorization)
+    frame, _bbox = grabber.latest()
+    if not frame and not grabber.using_device:
+        raise HTTPException(503, _camera_error() or "Camera not found: /dev/video0")
 
     async def frames():
         while True:
-            frame, _bbox = grabber.latest()
-            yield b"--frame\r\nContent-Type: image/jpeg\r\n\r\n" + frame + b"\r\n"
+            current, _bbox = grabber.latest()
+            if not current:
+                break
+            yield b"--frame\r\nContent-Type: image/jpeg\r\n\r\n" + current + b"\r\n"
             await asyncio.sleep(0.1)
 
     return StreamingResponse(frames(), media_type="multipart/x-mixed-replace; boundary=frame")
@@ -138,9 +185,15 @@ def get_stack(authorization: str | None = Header(default=None)) -> dict:
     return stack.snapshot()
 
 
+def _require_stack() -> None:
+    if not stack.available:
+        raise HTTPException(503, stack.message or "Stacklight not found")
+
+
 @app.post("/api/stacklight")
 def set_stack(body: LampIn, authorization: str | None = Header(default=None)) -> dict:
     _auth(authorization)
+    _require_stack()
     values = {key: value for key, value in body.model_dump().items() if value is not None}
     return stack.set_many(values)
 
@@ -148,6 +201,7 @@ def set_stack(body: LampIn, authorization: str | None = Header(default=None)) ->
 @app.post("/api/stacklight/blink")
 def blink(authorization: str | None = Header(default=None)) -> dict:
     _auth(authorization)
+    _require_stack()
     threading.Thread(target=stack.blink, daemon=True).start()
     return {"ok": True, "blinking": True}
 
@@ -155,13 +209,17 @@ def blink(authorization: str | None = Header(default=None)) -> dict:
 @app.post("/api/stacklight/off")
 def off(authorization: str | None = Header(default=None)) -> dict:
     _auth(authorization)
+    _require_stack()
     return stack.all_off()
 
 
 @app.get("/api/telemetry")
 def telemetry(authorization: str | None = Header(default=None)) -> dict:
     _auth(authorization)
-    return dht.read()
+    reading = dht.read()
+    if reading.get("error"):
+        return {"temp_c": None, "humidity": None, "source": None, "error": "DHT11 not found"}
+    return reading
 
 
 @app.get("/api/responder/status")
@@ -212,14 +270,6 @@ def run_detect(
         return detect(frame, conf, responder.config, route=route)
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(502, f"Detection failed ({exc})") from exc
-
-
-@app.post("/api/simulate-noread")
-def simulate(body: dict | None = None, authorization: str | None = Header(default=None)) -> dict:
-    _auth(authorization)
-    request = {"id": f"dry-{int(__import__('time').time() * 1000)}", "result": 0, "barcode": None}
-    result = responder.handle_noread(request)
-    return {"ok": True, "simulated": False, "request": request, **result}
 
 
 @app.post("/api/train")

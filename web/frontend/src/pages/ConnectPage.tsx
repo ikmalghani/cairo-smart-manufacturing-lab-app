@@ -185,13 +185,17 @@ export function ConnectPage() {
               {caps ? (
                 <dl className="mt-4 grid grid-cols-[140px_minmax(0,1fr)] gap-y-2 text-[13px]">
                   <dt className="text-secondary">Camera</dt>
-                  <dd className="num">{caps.camera ? `Holding ${String(caps.device ?? "/dev/video0")}` : "Unavailable"}</dd>
+                  <dd className="num">{caps.camera ? `Holding ${String(caps.device ?? "/dev/video0")}` : String(caps.camera_error ?? "Camera not found: /dev/video0")}</dd>
                   <dt className="text-secondary">Format</dt>
                   <dd className="num">{String(caps.resolution ?? "1280x720")} {String(caps.format ?? "MJPG")}</dd>
                   <dt className="text-secondary">Stacklight</dt>
-                  <dd className="num">{caps.gpio_stacklight ? String(caps.stacklight_backend) : "Unavailable"}</dd>
+                  <dd className="num">
+                    {caps.gpio_stacklight
+                      ? `${String(caps.stacklight_backend)}${caps.stacklight_chip ? ` ${String(caps.stacklight_chip)}` : ""}`
+                      : String(caps.stacklight_error ?? "Stacklight not found")}
+                  </dd>
                   <dt className="text-secondary">DHT11</dt>
-                  <dd className="num">{caps.dht11 ? String(caps.dht_backend) : "Unavailable"}</dd>
+                  <dd className="num">{caps.dht11 ? String(caps.dht_backend) : String(caps.dht_error ?? "DHT11 not found")}</dd>
                   <dt className="text-secondary">Mode</dt>
                   <dd className="num">{String(caps.mode)}</dd>
                 </dl>

@@ -2,27 +2,29 @@
 
 from __future__ import annotations
 
+import os
 import threading
 
-from .frames import render
+CAMERA_ERROR = "Camera not found: /dev/video0"
 
 
 class FrameGrabber:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._frame = b""
-        self._bbox = [0.36, 0.42, 0.58, 0.68]
         self._mode = "ui"
         self._cap = None
         self._using_device = False
         self._held = False
+        self.error = CAMERA_ERROR
         self.releases = 0
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._loop, name="frame-grabber", daemon=True)
 
     def start(self) -> None:
         self._held = True
-        self._thread.start()
+        if not self._thread.is_alive():
+            self._thread.start()
 
     def stop(self) -> None:
         self._stop.set()
@@ -47,19 +49,24 @@ class FrameGrabber:
         with self._lock:
             self._mode = mode
 
-    def latest(self) -> tuple[bytes, list[float]]:
+    def latest(self) -> tuple[bytes, None]:
         with self._lock:
-            if not self._frame:
-                frame, bbox = render()
-                self._frame = frame
-                self._bbox = bbox
-            return self._frame, list(self._bbox)
+            return self._frame, None
 
     def _open_camera(self) -> None:
-        self._held = True
+        if not os.path.exists("/dev/video0"):
+            self._using_device = False
+            self.error = CAMERA_ERROR
+            self._cap = None
+            return
         try:
             import cv2
-
+        except Exception:
+            self._using_device = False
+            self.error = f"{CAMERA_ERROR} (opencv is not installed)"
+            self._cap = None
+            return
+        try:
             cap = cv2.VideoCapture(0, cv2.CAP_V4L2)
             cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
             cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
@@ -70,12 +77,32 @@ class FrameGrabber:
                 if ok:
                     self._cap = cap
                     self._using_device = True
+                    self.error = ""
                     return
             cap.release()
-            self.releases += 1
-        except Exception:
+        except Exception as exc:  # noqa: BLE001 — report why the camera did not open
             self._cap = None
             self._using_device = False
+            detail = str(exc).strip() or "open failed"
+            self.error = f"{CAMERA_ERROR} ({detail})"
+            return
+        self._cap = None
+        self._using_device = False
+        self.error = CAMERA_ERROR
+
+    def _drop_camera(self) -> None:
+        cap = self._cap
+        self._cap = None
+        self._using_device = False
+        self.error = CAMERA_ERROR
+        if cap is not None:
+            try:
+                cap.release()
+            except Exception:
+                pass
+            self.releases += 1
+        with self._lock:
+            self._frame = b""
 
     def _read_device(self) -> bytes | None:
         cap = self._cap
@@ -97,12 +124,14 @@ class FrameGrabber:
     def _loop(self) -> None:
         self._open_camera()
         while not self._stop.is_set():
+            if self._cap is None:
+                self._open_camera()
+                self._stop.wait(2.0)
+                continue
             device_frame = self._read_device()
-            if device_frame is not None:
-                frame, bbox = device_frame, [0.0, 0.0, 1.0, 1.0]
-            else:
-                frame, bbox = render()
+            if device_frame is None:
+                self._drop_camera()
+                continue
             with self._lock:
-                self._frame = frame
-                self._bbox = bbox
-            self._stop.wait(0.03 if self._using_device else 0.1)
+                self._frame = device_frame
+            self._stop.wait(0.03)

@@ -33,7 +33,13 @@ def verify_web() -> None:
         check("health", health.status_code == 200 and health.json()["ok"])
 
         status = client.get("/api/status").json()
-        check("demo status", status["run_mode"] == "demo" and status["simulated"] is True)
+        check(
+            "pi missing",
+            status["pi_online"] is False
+            and status["pi_error"] == "Pi agent not found at http://10.20.21.18:8090"
+            and status["stacklight"]["available"] is False
+            and status["telemetry"] is None,
+        )
 
         created = client.post("/api/skus", json={"sku": "UTM-TEST-1", "name": "Test mailer", "barcode": "9551003999999", "uom": "EA"})
         check("sku create", created.status_code == 200, created.text)
@@ -44,62 +50,34 @@ def verify_web() -> None:
         check("sku search", any(row["sku"] == "UTM-TEST-1" for row in listed))
 
         exported = client.get("/api/skus/export")
-        check("sku export", exported.status_code == 200 and exported.json()["skus"])
+        check("sku export", exported.status_code == 200 and any(row["sku"] == "UTM-TEST-1" for row in exported.json()["skus"]))
         blob = io.BytesIO(json.dumps([{"sku": "UTM-IMP-1", "name": "Imported", "barcode": "9551003111111", "uom": "PK"}]).encode())
         imported = client.post("/api/skus/import", files={"file": ("skus.json", blob, "application/json")})
         check("sku import", imported.status_code == 200 and imported.json()["upserted"] == 1)
 
-        synced = client.post("/api/skus/sync").json()
-        check(
-            "sku sync",
-            synced["simulated"] is True and synced["payload"]["syncType"] == "full" and "barcodes" in synced["payload"],
-        )
+        synced = client.post("/api/skus/sync")
+        check("sku sync", synced.status_code == 503 and "Pi agent not found" in synced.json()["detail"], synced.text)
 
-        mode = client.post("/api/mode", json={"mode": "responder"}).json()
-        check("mode responder", mode["mode"] == "responder" and mode["stacklight"]["green"] is True and mode["stacklight"]["amber"] is False)
-        back = client.post("/api/mode", json={"mode": "ui"}).json()
-        check("mode ui", back["mode"] == "ui" and back["stacklight"]["amber"] is True)
+        mode = client.post("/api/mode", json={"mode": "responder"})
+        check("mode needs pi", mode.status_code == 503 and "Pi agent not found" in mode.json()["detail"])
 
-        lamps = client.post("/api/stacklight", json={"red": True, "buzzer": True}).json()
-        check("stacklight", lamps["red"] is True and lamps["buzzer"] is True)
-        off = client.post("/api/stacklight/off").json()
-        check("stacklight off", off["red"] is False and off["green"] is False and off["buzzer"] is False)
-        blink = client.post("/api/stacklight/blink")
-        check("blink", blink.status_code == 200)
+        lamps = client.post("/api/stacklight", json={"red": True, "buzzer": True})
+        check("stacklight needs pi", lamps.status_code == 503 and "Pi agent not found" in lamps.json()["detail"])
 
         tele = client.get("/api/telemetry").json()
-        check("telemetry", tele["current"]["temp_c"] > 0 and len(tele["history"]) > 10)
+        check("telemetry empty", tele["current"] is None and tele["history"] == [] and "Pi agent not found" in tele["error"])
 
         shot = client.get("/api/camera/snapshot")
-        check("snapshot", shot.status_code == 200 and shot.content[:2] == b"\xff\xd8")
+        check("snapshot missing", shot.status_code == 503 and "Pi agent not found" in shot.json()["detail"])
 
         boxes = client.get("/api/detections").json()
-        check("detections", boxes["simulated"] is True and boxes["detections"][0]["bbox"])
+        check("detections empty", boxes["detections"] == [])
 
         sample = client.post("/api/capture", json={"sku_id": sku_id})
-        check("capture", sample.status_code == 200, sample.text)
-        sample_id = sample.json()["id"]
-        annotated = client.put(f"/api/samples/{sample_id}", json={"bbox": [0.3, 0.4, 0.6, 0.7]})
-        check("annotate", annotated.status_code == 200 and annotated.json()["bbox"][0] == 0.3)
-        image = client.get(f"/api/samples/{sample_id}/image")
-        check("sample image", image.status_code == 200 and image.content[:2] == b"\xff\xd8")
+        check("capture missing", sample.status_code == 503 and "Pi agent not found" in sample.json()["detail"])
 
         train = client.post("/api/train")
-        check("train start", train.status_code == 200 and train.json()["simulated"] is True)
-        deadline = time.time() + 8
-        state = {}
-        while time.time() < deadline:
-            state = client.get("/api/train/status").json()
-            if state.get("status") in ("done", "failed"):
-                break
-            time.sleep(0.3)
-        check("train done", state.get("status") == "done", str(state.get("log", "")[-180:]))
-
-        dry = client.post("/api/simulate-noread", params={"sku_id": sku_id}).json()
-        check(
-            "simulate noread",
-            dry["ack"]["result"] == 1 and dry["ack"]["barcode"] == "9551003999999" and "latency_ms" in dry,
-        )
+        check("train needs frames", train.status_code == 400)
 
         saved = client.put(
             "/api/inference",
@@ -109,17 +87,8 @@ def verify_web() -> None:
         bench = client.post(
             "/api/inference/benchmark",
             json={"inference_mode": "local", "inference_conf": 0.4, "inference_timeout_ms": 2500, "inference_fallback": True},
-        ).json()
-        check(
-            "benchmark",
-            bench["ok"] and bench["device"] == "CPU: Raspberry Pi 5" and bench["latency_ms"] >= 100,
-            str(bench),
         )
-        remote = client.post(
-            "/api/inference/benchmark",
-            json={"inference_mode": "remote", "inference_url": "http://10.20.21.15:8095", "inference_conf": 0.4, "inference_timeout_ms": 2500, "inference_fallback": True},
-        ).json()
-        check("benchmark remote", remote["device"] == "CUDA: RTX 5090" and remote["simulated"] is True)
+        check("benchmark needs pi", bench.status_code == 503 and "Pi agent not found" in bench.json()["detail"], bench.text)
 
         settings = client.put(
             "/api/settings",
@@ -138,14 +107,18 @@ def verify_web() -> None:
         check("settings hidden", again["mqtt_password_set"] is True and "mqtt_password" not in again)
 
         pi = client.post("/api/connect/test-pi", json={"pi_host": "10.20.21.18", "pi_port": 8090}).json()
-        check("test pi", pi["ok"] and pi["simulated"] and pi["capabilities"]["camera"] is True)
+        check("test pi", pi["ok"] is False and pi["detail"] == "Pi agent not found at http://10.20.21.18:8090")
         broker = client.post(
             "/api/connect/test-broker",
             json={"mqtt_host": "10.20.21.15", "mqtt_port": 1883, "mqtt_username": "asm-service", "use_stored_password": True},
         ).json()
-        check("test broker", broker["ok"] is True)
-        pushed = client.post("/api/connect/push", json={"pi_host": "10.20.21.18", "pi_port": 8090, "identify_delay": 2}).json()
-        check("push config", pushed["ok"] and pushed["simulated"] and pushed["pushed"]["mqtt_password"] == "")
+        check(
+            "test broker",
+            broker["ok"] is True or broker["detail"] == "MQTT broker not reachable",
+            str(broker),
+        )
+        pushed = client.post("/api/connect/push", json={"pi_host": "10.20.21.18", "pi_port": 8090, "identify_delay": 2})
+        check("push config", pushed.status_code == 503 and "Pi agent not found" in pushed.json()["detail"])
 
         removed = client.delete(f"/api/skus/{sku_id}")
         check("sku delete", removed.status_code == 200)
@@ -158,30 +131,63 @@ def verify_pi() -> None:
     sys.path.insert(0, str(ROOT / "pi-agent"))
     from fastapi.testclient import TestClient
     from app.main import app, grabber
+    from app.stacklight import gpio_abi_ok, pinctrl_command, select_rp1, stacklight_command, stacklight_set_command
+
+    check("gpio abi", gpio_abi_ok())
+    check(
+        "rp1 label",
+        select_rp1(
+            [("/dev/gpiochip0", "pinctrl-bcm2712"), ("/dev/gpiochip4", "pinctrl-rp1")]
+        )
+        == "/dev/gpiochip4"
+        and select_rp1([("/dev/gpiochip0", "pinctrl-rp1"), ("/dev/gpiochip4", "pinctrl-bcm2712")])
+        == "/dev/gpiochip0"
+        and select_rp1([("/dev/gpiochip0", "pinctrl-bcm2835")]) is None,
+    )
+    check("stacklight cli order", stacklight_command("red", True) == ["stacklight", "on", "red"])
+    check("stacklight cli off", stacklight_command("amber", False) == ["stacklight", "off", "amber"])
+    check("stacklight set", stacklight_set_command("green", True) == ["stacklight", "set", "green", "1"])
+    check("stacklight set off", stacklight_set_command("buzzer", False) == ["stacklight", "set", "buzzer", "0"])
+    check("pinctrl active low", pinctrl_command(7, True) == ["pinctrl", "set", "7", "op", "dl"])
+    check("pinctrl off", pinctrl_command(25, False) == ["pinctrl", "set", "25", "op", "dh"])
 
     with TestClient(app) as client:
         before = grabber.releases
         held = grabber.held
-        check("pi health", client.get("/health").json()["ok"])
+        health = client.get("/health").json()
+        check("pi health", health["ok"] and health["stacklight_error"] and health["gpio_stacklight"] is False)
         caps = client.get("/api/capabilities").json()
-        check("pi held", caps["camera_held"] is True and held is True)
+        check("pi held", caps["camera_held"] is True and held is True and caps["camera"] is False)
+        check("pi camera", caps["camera_error"] == "Camera not found: /dev/video0")
+        check(
+            "pi stacklight",
+            caps["gpio_stacklight"] is False and str(caps["stacklight_error"]).startswith("Stacklight not found:"),
+            str(caps.get("stacklight_error")),
+        )
+        check("pi dht", caps["dht11"] is False and caps["dht_error"] == "DHT11 not found")
+        check(
+            "pi mqtt",
+            caps["mqtt_connected"] is True or caps["mqtt_error"] == "MQTT broker not reachable",
+        )
         first = client.post("/api/mode", json={"mode": "responder"}).json()
         second = client.post("/api/mode", json={"mode": "ui"}).json()
         check("pi mode keeps camera", first["camera_held"] and second["camera_held"] and grabber.releases == before)
         shot = client.get("/api/camera/snapshot")
-        check("pi snapshot", shot.status_code == 200 and shot.content[:2] == b"\xff\xd8")
+        check("pi snapshot", shot.status_code == 503 and shot.json()["detail"] == "Camera not found: /dev/video0")
         tele = client.get("/api/telemetry").json()
-        check("pi dht", "temp_c" in tele and "humidity" in tele)
-        lamps = client.post("/api/stacklight", json={"red": True}).json()
-        check("pi lamp", lamps["red"] is True)
+        check("pi dht reading", tele["temp_c"] is None and tele["error"] == "DHT11 not found")
+        lamps = client.post("/api/stacklight", json={"red": True})
+        check("pi lamp", lamps.status_code == 503 and str(lamps.json()["detail"]).startswith("Stacklight not found:"))
         client.post(
             "/api/config",
-            json={"identify_delay": 0, "barcodes": [{"sku": "UTM-MAIL-300", "barcode": "9551003000018", "uom": "CTN", "qtyPerUom": 1}], "inference_mode": "local"},
+            json={
+                "identify_delay": 0,
+                "barcodes": [{"sku": "UTM-MAIL-300", "barcode": "9551003000018", "uom": "CTN", "qtyPerUom": 1}],
+                "inference_mode": "local",
+            },
         )
-        dry = client.post("/api/simulate-noread", json={}).json()
-        check("pi noread", dry["ack"]["result"] in (0, 1) and "timestamp" in dry["ack"])
         trials = client.get("/api/responder/trials").json()["trials"]
-        check("pi trials", len(trials) >= 1)
+        check("pi trials", trials == [])
 
 
 def verify_worker() -> None:
@@ -198,7 +204,10 @@ def verify_worker() -> None:
         health = client.get("/health").json()
         check("worker health", health["status"] == "ok" and "device" in health and health["model_loaded"] is False)
         detected = client.post("/detect", files={"frame": ("f.jpg", buf.getvalue(), "image/jpeg")}, data={"conf": "0.40"}).json()
-        check("worker detect", "detections" in detected and "latency_ms" in detected and detected["device"])
+        check(
+            "worker detect",
+            detected["detections"] == [] and "latency_ms" in detected and detected["model_loaded"] is False,
+        )
         archive = io.BytesIO()
         with zipfile.ZipFile(archive, "w") as zf:
             zf.writestr("classes.json", json.dumps(["UTM-MAIL-300"]))
@@ -213,7 +222,7 @@ def verify_worker() -> None:
             if state["status"] in ("done", "failed"):
                 break
             time.sleep(0.2)
-        check("worker train", state["status"] == "done", state.get("log", "")[-200:])
+        check("worker train", state["status"] == "failed" and "Ultralytics is not installed" in state.get("log", ""), state.get("log", "")[-200:])
         missing = client.get("/model")
         check("worker model absent", missing.status_code == 404)
 

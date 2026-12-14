@@ -3,7 +3,15 @@ import type { Detection } from "../types";
 
 type Fit = { left: number; top: number; width: number; height: number };
 
-export function FrameViewport({ src, detections }: { src: string; detections: Detection[] }) {
+export function FrameViewport({
+  src,
+  detections,
+  empty,
+}: {
+  src: string | null;
+  detections: Detection[];
+  empty?: string | null;
+}) {
   const wrapRef = useRef<HTMLDivElement>(null);
   const imgRef = useRef<HTMLImageElement>(null);
   const [fit, setFit] = useState<Fit>({ left: 0, top: 0, width: 0, height: 0 });
@@ -35,6 +43,14 @@ export function FrameViewport({ src, detections }: { src: string; detections: De
       img.removeEventListener("load", measure);
     };
   }, [src]);
+
+  if (!src) {
+    return (
+      <div className="flex h-full w-full items-center justify-center bg-sidebar px-8 text-center text-[13px] text-secondary">
+        {empty || ""}
+      </div>
+    );
+  }
 
   return (
     <div ref={wrapRef} className="relative h-full w-full bg-sidebar">

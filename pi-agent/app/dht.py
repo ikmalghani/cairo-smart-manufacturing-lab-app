@@ -1,10 +1,9 @@
-"""DHT11 via the kernel IIO sysfs, the dht11 CLI, or a labeled mock."""
+"""DHT11 via the kernel IIO sysfs, or the host dht11 CLI when that binary is present."""
 
 from __future__ import annotations
 
 import glob
 import json
-import math
 import shutil
 import subprocess
 import time
@@ -13,23 +12,25 @@ from pathlib import Path
 
 class DHT11:
     def __init__(self) -> None:
-        self.backend = "mock"
+        self.backend: str | None = None
+        self.error = "DHT11 not found"
+
+    @property
+    def available(self) -> bool:
+        return self.backend in ("iio", "cli")
 
     def read(self) -> dict:
         iio = self._read_iio()
         if iio:
+            self.error = None
             return iio
         cli = self._read_cli()
         if cli:
+            self.error = None
             return cli
-        self.backend = "mock"
-        now = time.time()
-        return {
-            "temp_c": round(24.0 + math.sin(now / 30) * 0.6, 2),
-            "humidity": round(50 + math.cos(now / 40) * 3, 1),
-            "simulated": True,
-            "source": "mock",
-        }
+        self.backend = None
+        self.error = "DHT11 not found"
+        return {"temp_c": None, "humidity": None, "source": None, "error": self.error}
 
     def _read_iio(self) -> dict | None:
         for base in sorted(glob.glob("/sys/bus/iio/devices/iio:device*")):
@@ -43,12 +44,7 @@ class DHT11:
                     hum = int(hum_path.read_text().strip()) / 1000.0
                     if -40 <= temp <= 85 and 0 <= hum <= 100:
                         self.backend = "iio"
-                        return {
-                            "temp_c": round(temp, 2),
-                            "humidity": round(hum, 1),
-                            "simulated": False,
-                            "source": "iio",
-                        }
+                        return {"temp_c": round(temp, 2), "humidity": round(hum, 1), "source": "iio"}
                 except (OSError, ValueError):
                     time.sleep(0.05)
         return None
@@ -75,4 +71,4 @@ class DHT11:
         except (ValueError, KeyError, IndexError, json.JSONDecodeError):
             return None
         self.backend = "cli"
-        return {"temp_c": round(temp, 2), "humidity": round(hum, 1), "simulated": False, "source": "cli"}
+        return {"temp_c": round(temp, 2), "humidity": round(hum, 1), "source": "cli"}

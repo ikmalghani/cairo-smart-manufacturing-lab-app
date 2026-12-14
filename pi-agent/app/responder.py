@@ -70,7 +70,7 @@ class Responder:
 
     def remember(self, request: dict, response: dict, latency_ms: float) -> None:
         self.trials.appendleft(
-            {"ts": iso_now(), "request": request, "response": response, "latency_ms": latency_ms, "simulated": False}
+            {"ts": iso_now(), "request": request, "response": response, "latency_ms": latency_ms}
         )
 
     def publish_master(self, payload: dict) -> bool:
@@ -90,7 +90,9 @@ class Responder:
             from paho.mqtt.client import CallbackAPIVersion, Client
         except Exception:
             return
-        client = Client(CallbackAPIVersion.VERSION2, client_id="utm-rpi-station")
+        # Distinct from the host vision-identify client so this agent does not
+        # kick that session off the broker.
+        client = Client(CallbackAPIVersion.VERSION2, client_id="utm-pi-agent")
         client.on_connect = self._on_connect
         client.on_disconnect = self._on_disconnect
         client.on_message = self._on_message

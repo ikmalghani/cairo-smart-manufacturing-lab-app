@@ -1,4 +1,4 @@
-"""UTM station web API. Demo simulation and live proxy to the Pi agent."""
+"""UTM station web API. Proxies the Pi agent, broker, and inference worker."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ import asyncio
 import io
 import json
 import os
-import random
+import sqlite3
 import threading
 import time
 import zipfile
@@ -20,7 +20,6 @@ from fastapi.responses import FileResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 
 import db
-import media
 
 app = FastAPI(title="UTM station", version="1.0.0")
 app.add_middleware(
@@ -35,10 +34,8 @@ if not STATIC_DIR:
     candidate = Path(__file__).resolve().parent.parent / "frontend" / "dist"
     STATIC_DIR = candidate if candidate.exists() else Path()
 
-_blink_lock = threading.Lock()
-_blinking = False
-_train_lock = threading.Lock()
-_live_cache = {"at": 0.0, "pi": None, "error": None}
+_probe_cache = {"at": 0.0, "url": "", "caps": None, "error": None}
+_infer_cache = {"at": 0.0, "url": "", "error": None}
 _detections: list[dict] = []
 
 
@@ -47,7 +44,6 @@ def iso_now() -> str:
 
 
 class SettingsPatch(BaseModel):
-    run_mode: str | None = None
     station_mode: str | None = None
     pi_host: str | None = None
     pi_port: int | None = None
@@ -100,10 +96,6 @@ class LampIn(BaseModel):
     buzzer: bool | None = None
 
 
-class RunModeIn(BaseModel):
-    run_mode: str
-
-
 class ConnectIn(BaseModel):
     pi_host: str | None = None
     pi_port: int | None = None
@@ -134,8 +126,6 @@ class InferenceIn(BaseModel):
 
 
 def _validate_settings(patch: dict) -> None:
-    if "run_mode" in patch and patch["run_mode"] not in ("demo", "live"):
-        raise HTTPException(400, "Run mode must be demo or live")
     if "station_mode" in patch and patch["station_mode"] not in ("ui", "responder"):
         raise HTTPException(400, "Station mode must be ui or responder")
     if "pi_port" in patch and not (1 <= int(patch["pi_port"]) <= 65535):
@@ -155,14 +145,12 @@ def _validate_settings(patch: dict) -> None:
             raise HTTPException(400, "Host is required")
 
 
-def _apply_mode_lamps(mode: str) -> dict:
-    if mode == "responder":
-        return {"stack_green": True, "stack_amber": False, "station_mode": mode}
-    return {"stack_green": False, "stack_amber": True, "station_mode": mode}
-
-
 def pi_base(settings: dict) -> str:
     return f"http://{settings['pi_host']}:{int(settings['pi_port'])}"
+
+
+def pi_unreachable(settings: dict) -> str:
+    return f"Pi agent not found at {pi_base(settings)}"
 
 
 def pi_headers(settings: dict, token: str | None = None) -> dict:
@@ -170,6 +158,34 @@ def pi_headers(settings: dict, token: str | None = None) -> dict:
     if value:
         return {"Authorization": f"Bearer {value}"}
     return {}
+
+
+def _empty_lamps(error: str | None) -> dict:
+    return {
+        "red": False,
+        "amber": False,
+        "green": False,
+        "buzzer": False,
+        "blinking": False,
+        "available": False,
+        "backend": None,
+        "error": error,
+        "chip": None,
+    }
+
+
+def _translate(exc: Exception, settings: dict) -> HTTPException:
+    if isinstance(exc, httpx.HTTPStatusError):
+        detail = None
+        try:
+            body = exc.response.json()
+            if isinstance(body, dict) and isinstance(body.get("detail"), str):
+                detail = body["detail"]
+        except Exception:
+            detail = None
+        if detail:
+            return HTTPException(exc.response.status_code, detail)
+    return HTTPException(503, pi_unreachable(settings))
 
 
 def _sku_rows(q: str | None = None) -> list[dict]:
@@ -187,9 +203,6 @@ def _sku_rows(q: str | None = None) -> list[dict]:
     return [dict(row) for row in conn.execute(sql, args)]
 
 
-import sqlite3 as _sqlite3
-
-
 def _sample_dict(row) -> dict:
     item = dict(row)
     item["bbox"] = json.loads(item["bbox"]) if item.get("bbox") else None
@@ -197,92 +210,79 @@ def _sample_dict(row) -> dict:
     return item
 
 
-def _latest_telemetry(simulated: bool | None) -> dict | None:
+def _latest_telemetry() -> dict | None:
     conn = db.get_conn()
-    if simulated is None:
-        row = conn.execute("SELECT * FROM telemetry ORDER BY id DESC LIMIT 1").fetchone()
-    else:
-        row = conn.execute(
-            "SELECT * FROM telemetry WHERE simulated = ? ORDER BY id DESC LIMIT 1",
-            (1 if simulated else 0,),
-        ).fetchone()
+    row = conn.execute("SELECT id, ts, temp_c, humidity FROM telemetry ORDER BY id DESC LIMIT 1").fetchone()
     return dict(row) if row else None
 
 
-def _history(simulated: bool, limit: int = 80) -> list[dict]:
+def _history(limit: int = 80) -> list[dict]:
     conn = db.get_conn()
     rows = conn.execute(
-        "SELECT ts, temp_c, humidity, simulated FROM telemetry WHERE simulated = ? ORDER BY id DESC LIMIT ?",
-        (1 if simulated else 0, limit),
+        "SELECT ts, temp_c, humidity FROM telemetry ORDER BY id DESC LIMIT ?",
+        (limit,),
     ).fetchall()
-    return [dict(r) for r in reversed(rows)]
+    return [dict(row) for row in reversed(rows)]
 
 
-def _tick_demo_telemetry() -> None:
-    settings = db.get_settings()
-    if settings["run_mode"] != "demo":
+def _remember_telemetry(reading: dict | None) -> None:
+    if not reading or reading.get("temp_c") is None or reading.get("humidity") is None:
         return
-    last = _latest_telemetry(True)
-    if last:
-        prev = datetime.fromisoformat(last["ts"])
-        if prev.tzinfo is None:
-            prev = prev.replace(tzinfo=timezone.utc)
-        if (datetime.now(timezone.utc) - prev).total_seconds() < 3:
-            return
-    temp = (last["temp_c"] if last else 24.2) + random.uniform(-0.12, 0.12)
-    hum = (last["humidity"] if last else 49.0) + random.uniform(-0.35, 0.35)
-    temp = round(max(22.0, min(27.5, temp)), 2)
-    hum = round(max(38.0, min(62.0, hum)), 1)
     conn = db.get_conn()
     conn.execute(
-        "INSERT INTO telemetry (ts, temp_c, humidity, simulated) VALUES (?, ?, ?, 1)",
-        (iso_now(), temp, hum),
+        "INSERT INTO telemetry (ts, temp_c, humidity) VALUES (?, ?, ?)",
+        (iso_now(), round(float(reading["temp_c"]), 2), round(float(reading["humidity"]), 1)),
     )
     conn.execute("DELETE FROM telemetry WHERE id NOT IN (SELECT id FROM telemetry ORDER BY id DESC LIMIT 500)")
     conn.commit()
 
 
-def _pull_live_telemetry(settings: dict) -> dict | None:
+def probe_pi(settings: dict, force: bool = False) -> tuple[dict | None, str | None]:
+    url = pi_base(settings)
+    now = time.monotonic()
+    if not force and _probe_cache["url"] == url and now - _probe_cache["at"] < 1.5:
+        return _probe_cache["caps"], _probe_cache["error"]
+    message = pi_unreachable(settings)
+    caps = None
     try:
-        response = httpx.get(
-            f"{pi_base(settings)}/api/telemetry",
-            headers=pi_headers(settings),
-            timeout=2.5,
-        )
-        response.raise_for_status()
-        payload = response.json()
-        temp = float(payload["temp_c"])
-        hum = float(payload["humidity"])
-        simulated = 1 if payload.get("simulated") else 0
-        conn = db.get_conn()
-        conn.execute(
-            "INSERT INTO telemetry (ts, temp_c, humidity, simulated) VALUES (?, ?, ?, ?)",
-            (iso_now(), round(temp, 2), round(hum, 1), simulated),
-        )
-        conn.commit()
-        _live_cache["error"] = None
-        return payload
-    except Exception as exc:  # noqa: BLE001 — surface the Pi error to the operator
-        _live_cache["error"] = str(exc)
+        response = httpx.get(f"{url}/api/capabilities", headers=pi_headers(settings), timeout=2.5)
+        if response.status_code == 401:
+            message = f"Pi agent at {url} rejected the API token"
+        else:
+            response.raise_for_status()
+            caps = response.json()
+            _remember_telemetry(caps.get("telemetry"))
+            message = None
+    except httpx.HTTPStatusError as exc:
+        if exc.response.status_code == 401:
+            message = f"Pi agent at {url} rejected the API token"
+        else:
+            message = pi_unreachable(settings)
+        caps = None
+    except Exception:
+        caps = None
+        message = pi_unreachable(settings)
+    _probe_cache.update(at=now, url=url, caps=caps, error=message)
+    return caps, message
+
+
+def inference_error(settings: dict, force: bool = False) -> str | None:
+    if settings.get("inference_mode") != "remote":
         return None
-
-
-def _demo_detection(settings: dict | None = None) -> dict:
-    bbox = media.current_bbox()
-    conn = db.get_conn()
-    row = conn.execute("SELECT sku FROM skus ORDER BY sku LIMIT 1").fetchone()
-    label = row["sku"] if row else "parcel"
-    return {
-        "label": label,
-        "conf": 0.86,
-        "bbox": bbox,
-        "simulated": True,
-    }
-
-
-def _remember_detections(items: list[dict]) -> None:
-    global _detections
-    _detections = items
+    url = str(settings.get("inference_url") or "").rstrip("/")
+    if not url:
+        return "Inference worker not found"
+    now = time.monotonic()
+    if not force and _infer_cache["url"] == url and now - _infer_cache["at"] < 4:
+        return _infer_cache["error"]
+    error = None
+    try:
+        response = httpx.get(url + "/health", timeout=2.0)
+        response.raise_for_status()
+    except Exception:
+        error = "Inference worker not found"
+    _infer_cache.update(at=now, url=url, error=error)
+    return error
 
 
 def _config_payload(settings: dict) -> dict:
@@ -322,14 +322,6 @@ def _master_payload() -> dict:
             for row in _sku_rows()
         ],
     }
-
-
-def _map_detection(label: str) -> tuple[str | None, str]:
-    conn = db.get_conn()
-    row = conn.execute("SELECT * FROM skus WHERE sku = ?", (label,)).fetchone()
-    if row is None:
-        return None, f"No barcode for {label}"
-    return row["barcode"], "identified"
 
 
 def _broker_test(host: str, port: int, username: str, password: str) -> dict:
@@ -378,79 +370,33 @@ def _broker_test(host: str, port: int, username: str, password: str) -> dict:
     return result
 
 
-def _annotated_samples() -> list[dict]:
-    conn = db.get_conn()
-    rows = conn.execute(
-        """
-        SELECT m.*, s.sku FROM samples m
-        JOIN skus s ON s.id = m.sku_id
-        WHERE m.bbox IS NOT NULL
-        ORDER BY m.id
-        """
-    ).fetchall()
-    return [_sample_dict(row) | {"sku": row["sku"]} for row in rows]
-
-
 def _append_train_log(job_id: int, line: str, progress: float, status: str) -> None:
     with db._lock:
-        _append_train_log_unlocked(job_id, line, progress, status)
-
-
-def _append_train_log_unlocked(job_id: int, line: str, progress: float, status: str) -> None:
-    conn = db.get_conn()
-    row = conn.execute("SELECT log FROM train_jobs WHERE id = ?", (job_id,)).fetchone()
-    log = (row["log"] + "\n" if row and row["log"] else "") + line
-    finished = iso_now() if status in ("done", "failed") else None
-    conn.execute(
-        "UPDATE train_jobs SET log = ?, progress = ?, status = ?, finished_at = COALESCE(?, finished_at) WHERE id = ?",
-        (log, progress, status, finished, job_id),
-    )
-    conn.commit()
-
-
-def _run_demo_train(job_id: int, classes: list[str], count: int) -> None:
-    lines = [
-        f"Dataset {count} annotated images, {len(classes)} classes",
-        "mosaic off" if count < 60 else "mosaic on",
-        "device CPU  demo trainer",
-    ]
-    for line in lines:
-        _append_train_log(job_id, line, 0.05, "running")
-        time.sleep(0.25)
-    epochs = 8
-    for epoch in range(1, epochs + 1):
-        loss = round(2.4 - epoch * 0.22, 3)
-        _append_train_log(
-            job_id,
-            f"epoch {epoch}/{epochs}  box_loss {loss:.3f}  cls_loss {max(0.2, loss - 0.4):.3f}",
-            epoch / epochs,
-            "running",
+        conn = db.get_conn()
+        row = conn.execute("SELECT log FROM train_jobs WHERE id = ?", (job_id,)).fetchone()
+        log = (row["log"] + "\n" if row and row["log"] else "") + line
+        finished = iso_now() if status in ("done", "failed") else None
+        conn.execute(
+            "UPDATE train_jobs SET log = ?, progress = ?, status = ?, finished_at = COALESCE(?, finished_at) WHERE id = ?",
+            (log, progress, status, finished, job_id),
         )
-        time.sleep(0.35)
-    _append_train_log(job_id, "weights demo-detector.pt  mAP50 0.81", 1, "done")
-    conn = db.get_conn()
-    conn.execute(
-        "UPDATE skus SET model_status = 'ready', updated_at = ? WHERE sku IN ({})".format(
-            ",".join("?" * len(classes))
-        ),
-        (iso_now(), *classes),
-    )
-    conn.commit()
+        conn.commit()
 
 
 def _forward_train(job_id: int, settings: dict, blob: bytes) -> None:
-    url = settings["inference_url"].rstrip("/") + "/train"
-    if settings["inference_mode"] != "remote":
+    remote = settings["inference_mode"] == "remote"
+    if remote:
+        url = settings["inference_url"].rstrip("/") + "/train"
+        status_url = settings["inference_url"].rstrip("/") + "/train/status"
+    else:
         url = pi_base(settings) + "/api/train"
+        status_url = pi_base(settings) + "/api/train/status"
     try:
         response = httpx.post(url, files={"dataset": ("dataset.zip", blob, "application/zip")}, timeout=30)
         response.raise_for_status()
         payload = response.json()
         _append_train_log(job_id, f"Queued on {url} as job {payload.get('job_id', '')}".strip(), 0.1, "running")
         remote_id = payload.get("job_id")
-        status_url = url.rsplit("/", 1)[0] + "/train/status"
-        if settings["inference_mode"] != "remote":
-            status_url = pi_base(settings) + "/api/train/status"
         for _ in range(120):
             time.sleep(1)
             probe = httpx.get(status_url, params={"job_id": remote_id} if remote_id else None, timeout=5)
@@ -460,7 +406,10 @@ def _forward_train(job_id: int, settings: dict, blob: bytes) -> None:
             log_tail = body.get("log") or ""
             if log_tail:
                 conn = db.get_conn()
-                conn.execute("UPDATE train_jobs SET log = ?, progress = ?, status = ? WHERE id = ?", (log_tail, progress, "running" if status == "running" else status, job_id))
+                conn.execute(
+                    "UPDATE train_jobs SET log = ?, progress = ?, status = ? WHERE id = ?",
+                    (log_tail, progress, "running" if status == "running" else status, job_id),
+                )
                 conn.commit()
             if status in ("done", "failed"):
                 if status == "done":
@@ -476,10 +425,22 @@ def _forward_train(job_id: int, settings: dict, blob: bytes) -> None:
                         conn.commit()
                 return
         _append_train_log(job_id, "Training status timed out", 1, "failed")
+    except httpx.TransportError:
+        detail = "Inference worker not found" if remote else pi_unreachable(settings)
+        _append_train_log(job_id, detail, 1, "failed")
+        conn = db.get_conn()
+        conn.execute(
+            "UPDATE skus SET model_status = 'failed', updated_at = ? WHERE model_status = 'training'",
+            (iso_now(),),
+        )
+        conn.commit()
     except Exception as exc:  # noqa: BLE001
         _append_train_log(job_id, f"Training request failed: {exc}", 1, "failed")
         conn = db.get_conn()
-        conn.execute("UPDATE skus SET model_status = 'failed', updated_at = ? WHERE model_status = 'training'", (iso_now(),))
+        conn.execute(
+            "UPDATE skus SET model_status = 'failed', updated_at = ? WHERE model_status = 'training'",
+            (iso_now(),),
+        )
         conn.commit()
 
 
@@ -504,6 +465,63 @@ def _build_dataset_zip(samples: list[dict]) -> tuple[bytes, list[str]]:
     return buf.getvalue(), classes
 
 
+def _annotated_samples() -> list[dict]:
+    conn = db.get_conn()
+    rows = conn.execute(
+        """
+        SELECT m.*, s.sku FROM samples m
+        JOIN skus s ON s.id = m.sku_id
+        WHERE m.bbox IS NOT NULL
+        ORDER BY m.id
+        """
+    ).fetchall()
+    return [_sample_dict(row) | {"sku": row["sku"]} for row in rows]
+
+
+def _remember_detections(items: list[dict]) -> None:
+    global _detections
+    _detections = items
+
+
+def _push_mode(settings: dict, mode: str) -> dict:
+    response = httpx.post(
+        f"{pi_base(settings)}/api/mode",
+        headers=pi_headers(settings),
+        json={"mode": mode},
+        timeout=4,
+    )
+    response.raise_for_status()
+    return response.json()
+
+
+def _merge_connect(body: ConnectIn) -> dict:
+    settings = db.get_settings()
+    data = body.model_dump()
+    host = data["pi_host"] or settings["pi_host"]
+    port = data["pi_port"] or settings["pi_port"]
+    token = settings["pi_token"] if data["use_stored_token"] or not data["pi_token"] else data["pi_token"]
+    mqtt_host = data["mqtt_host"] or settings["mqtt_host"]
+    mqtt_port = data["mqtt_port"] or settings["mqtt_port"]
+    username = data["mqtt_username"] if data["mqtt_username"] is not None else settings["mqtt_username"]
+    password = settings["mqtt_password"] if data["use_stored_password"] or not data["mqtt_password"] else data["mqtt_password"]
+    return {
+        "pi_host": host,
+        "pi_port": int(port),
+        "pi_token": token,
+        "mqtt_host": mqtt_host,
+        "mqtt_port": int(mqtt_port),
+        "mqtt_username": username,
+        "mqtt_password": password,
+        "identify_delay": data["identify_delay"] if data["identify_delay"] is not None else settings["identify_delay"],
+        "topic_identify": data["topic_identify"] or settings["topic_identify"],
+        "topic_ack": data["topic_ack"] or settings["topic_ack"],
+        "topic_master": data["topic_master"] or settings["topic_master"],
+        "topic_control": data["topic_control"] or settings["topic_control"],
+        "topic_status": data["topic_status"] or settings["topic_status"],
+        "trainserver_url": data["trainserver_url"] if data["trainserver_url"] is not None else settings["trainserver_url"],
+    }
+
+
 @app.on_event("startup")
 def _startup() -> None:
     db.get_conn()
@@ -517,38 +535,45 @@ def health() -> dict:
 @app.get("/api/status")
 def status() -> dict:
     settings = db.get_settings()
-    if settings["run_mode"] == "demo":
-        _tick_demo_telemetry()
-        point = _latest_telemetry(True)
-        simulated = True
-        pi_error = None
+    caps, err = probe_pi(settings)
+    point = _latest_telemetry()
+    if err or not caps:
+        lamps = _empty_lamps(err or pi_unreachable(settings))
+        camera_error = err
+        dht_error = err
+        mqtt_connected = False
+        mqtt_error = None
+        pi_online = False
+        current = None
     else:
-        _pull_live_telemetry(settings)
-        point = _latest_telemetry(False) or _latest_telemetry(None)
-        simulated = bool(point["simulated"]) if point else False
-        pi_error = _live_cache["error"]
-    detection = _demo_detection(settings) if settings["run_mode"] == "demo" else (_detections[0] if _detections else None)
-    if settings["run_mode"] == "demo" and detection:
-        _remember_detections([detection])
+        lamps = caps.get("stacklight") or _empty_lamps(caps.get("stacklight_error") or "Stacklight not found")
+        if not lamps.get("error") and not lamps.get("available"):
+            lamps = {**lamps, "error": caps.get("stacklight_error") or "Stacklight not found"}
+        camera_error = caps.get("camera_error")
+        dht_error = caps.get("dht_error")
+        mqtt_connected = bool(caps.get("mqtt_connected"))
+        mqtt_error = None if mqtt_connected else (caps.get("mqtt_error") or "MQTT broker not reachable")
+        pi_online = True
+        mode = caps.get("mode")
+        if mode in ("ui", "responder") and mode != settings["station_mode"]:
+            settings = db.update_settings({"station_mode": mode})
+        current = None if dht_error or point is None else {"temp_c": point["temp_c"], "humidity": point["humidity"], "ts": point["ts"]}
     return {
-        "run_mode": settings["run_mode"],
         "station_mode": settings["station_mode"],
-        "simulated": settings["run_mode"] == "demo",
-        "stacklight": {**db.lamps_from(settings), "blinking": _blinking},
-        "telemetry": None
-        if point is None
-        else {
-            "temp_c": point["temp_c"],
-            "humidity": point["humidity"],
-            "ts": point["ts"],
-            "simulated": bool(point["simulated"]),
-        },
-        "telemetry_simulated": simulated,
+        "stacklight": lamps,
+        "telemetry": current,
         "pi_host": settings["pi_host"],
         "pi_port": settings["pi_port"],
+        "pi_url": pi_base(settings),
+        "pi_online": pi_online,
+        "pi_error": err,
+        "camera_error": camera_error,
+        "dht_error": dht_error,
+        "mqtt_connected": mqtt_connected,
+        "mqtt_error": mqtt_error,
         "inference_mode": settings["inference_mode"],
-        "pi_error": pi_error,
-        "detection": detection,
+        "inference_error": inference_error(settings),
+        "detection": _detections[0] if _detections else None,
         "server_time": iso_now(),
     }
 
@@ -572,32 +597,14 @@ def write_settings(body: SettingsPatch) -> dict:
         patch["pi_token"] = ""
     if body.clear_mqtt_password:
         patch["mqtt_password"] = ""
-    if "station_mode" in patch and patch["station_mode"] != current["station_mode"]:
-        if current["run_mode"] == "live" and "run_mode" not in patch:
-            _push_mode(current, patch["station_mode"])
-        patch.update(_apply_mode_lamps(patch["station_mode"]))
     _validate_settings(patch)
+    if "station_mode" in patch and patch["station_mode"] != current["station_mode"]:
+        try:
+            _push_mode(current, patch["station_mode"])
+        except Exception as exc:  # noqa: BLE001
+            raise _translate(exc, current) from exc
     updated = db.update_settings(patch)
     return db.public_settings(updated)
-
-
-@app.post("/api/run-mode")
-def set_run_mode(body: RunModeIn) -> dict:
-    if body.run_mode not in ("demo", "live"):
-        raise HTTPException(400, "Run mode must be demo or live")
-    updated = db.update_settings({"run_mode": body.run_mode})
-    return {"run_mode": updated["run_mode"], "simulated": updated["run_mode"] == "demo"}
-
-
-def _push_mode(settings: dict, mode: str) -> dict:
-    response = httpx.post(
-        f"{pi_base(settings)}/api/mode",
-        headers=pi_headers(settings),
-        json={"mode": mode},
-        timeout=4,
-    )
-    response.raise_for_status()
-    return response.json()
 
 
 @app.post("/api/mode")
@@ -605,72 +612,24 @@ def set_mode(body: ModeIn) -> dict:
     if body.mode not in ("ui", "responder"):
         raise HTTPException(400, "Station mode must be ui or responder")
     settings = db.get_settings()
-    remote = None
-    if settings["run_mode"] == "live":
-        try:
-            remote = _push_mode(settings, body.mode)
-        except Exception as exc:  # noqa: BLE001
-            raise HTTPException(502, f"Pi agent did not change mode ({exc})") from exc
-    patch = _apply_mode_lamps(body.mode)
-    if remote and "stacklight" in remote:
-        lamps = remote["stacklight"]
-        patch.update(
-            {
-                "stack_red": lamps.get("red", False),
-                "stack_amber": lamps.get("amber", False),
-                "stack_green": lamps.get("green", False),
-                "stack_buzzer": lamps.get("buzzer", False),
-            }
-        )
-    updated = db.update_settings(patch)
-    return {
-        "mode": updated["station_mode"],
-        "stacklight": db.lamps_from(updated),
-        "simulated": settings["run_mode"] == "demo",
-    }
+    try:
+        remote = _push_mode(settings, body.mode)
+    except Exception as exc:  # noqa: BLE001
+        raise _translate(exc, settings) from exc
+    updated = db.update_settings({"station_mode": body.mode})
+    lamps = remote.get("stacklight") or _empty_lamps(None)
+    return {"mode": updated["station_mode"], "stacklight": lamps}
 
 
 @app.get("/api/stacklight")
 def get_stacklight() -> dict:
     settings = db.get_settings()
-    if settings["run_mode"] == "live":
-        try:
-            response = httpx.get(f"{pi_base(settings)}/api/stacklight", headers=pi_headers(settings), timeout=3)
-            response.raise_for_status()
-            lamps = response.json()
-            db.update_settings(
-                {
-                    "stack_red": bool(lamps.get("red")),
-                    "stack_amber": bool(lamps.get("amber")),
-                    "stack_green": bool(lamps.get("green")),
-                    "stack_buzzer": bool(lamps.get("buzzer")),
-                }
-            )
-        except Exception as exc:  # noqa: BLE001
-            raise HTTPException(502, f"Pi stacklight did not respond ({exc})") from exc
-        settings = db.get_settings()
-    return {**db.lamps_from(settings), "blinking": _blinking, "simulated": settings["run_mode"] == "demo"}
-
-
-def _write_lamps(values: dict) -> dict:
-    settings = db.get_settings()
-    if settings["run_mode"] == "live":
-        try:
-            response = httpx.post(
-                f"{pi_base(settings)}/api/stacklight",
-                headers=pi_headers(settings),
-                json=values,
-                timeout=3,
-            )
-            response.raise_for_status()
-        except Exception as exc:  # noqa: BLE001
-            raise HTTPException(502, f"Pi stacklight did not accept the change ({exc})") from exc
-    patch = {}
-    for name, key in (("red", "stack_red"), ("amber", "stack_amber"), ("green", "stack_green"), ("buzzer", "stack_buzzer")):
-        if name in values:
-            patch[key] = bool(values[name])
-    updated = db.update_settings(patch)
-    return {**db.lamps_from(updated), "blinking": _blinking, "simulated": settings["run_mode"] == "demo"}
+    try:
+        response = httpx.get(f"{pi_base(settings)}/api/stacklight", headers=pi_headers(settings), timeout=3)
+        response.raise_for_status()
+    except Exception as exc:  # noqa: BLE001
+        raise _translate(exc, settings) from exc
+    return response.json()
 
 
 @app.post("/api/stacklight")
@@ -678,111 +637,82 @@ def set_stacklight(body: LampIn) -> dict:
     values = {k: v for k, v in body.model_dump().items() if v is not None}
     if not values:
         raise HTTPException(400, "No lamp was included")
-    return _write_lamps(values)
-
-
-def _blink_worker(previous: dict) -> None:
-    global _blinking
+    settings = db.get_settings()
     try:
-        for i in range(6):
-            on = i % 2 == 0
-            db.update_settings({"stack_red": on, "stack_amber": on, "stack_green": on})
-            time.sleep(0.35)
-        db.update_settings(
-            {
-                "stack_red": previous["red"],
-                "stack_amber": previous["amber"],
-                "stack_green": previous["green"],
-                "stack_buzzer": previous["buzzer"],
-            }
+        response = httpx.post(
+            f"{pi_base(settings)}/api/stacklight",
+            headers=pi_headers(settings),
+            json=values,
+            timeout=3,
         )
-    finally:
-        with _blink_lock:
-            _blinking = False
+        response.raise_for_status()
+    except Exception as exc:  # noqa: BLE001
+        raise _translate(exc, settings) from exc
+    _probe_cache["at"] = 0.0
+    return response.json()
 
 
 @app.post("/api/stacklight/blink")
 def blink_stacklight() -> dict:
-    global _blinking
     settings = db.get_settings()
-    if settings["run_mode"] == "live":
-        try:
-            response = httpx.post(f"{pi_base(settings)}/api/stacklight/blink", headers=pi_headers(settings), timeout=4)
-            response.raise_for_status()
-            return response.json() | {"simulated": False}
-        except Exception as exc:  # noqa: BLE001
-            raise HTTPException(502, f"Pi stacklight did not blink ({exc})") from exc
-    with _blink_lock:
-        if not _blinking:
-            _blinking = True
-            previous = db.lamps_from(settings)
-            threading.Thread(target=_blink_worker, args=(previous,), daemon=True).start()
-    return {"ok": True, "blinking": True, "simulated": True}
+    try:
+        response = httpx.post(f"{pi_base(settings)}/api/stacklight/blink", headers=pi_headers(settings), timeout=4)
+        response.raise_for_status()
+    except Exception as exc:  # noqa: BLE001
+        raise _translate(exc, settings) from exc
+    return response.json()
 
 
 @app.post("/api/stacklight/off")
 def stacklight_off() -> dict:
     settings = db.get_settings()
-    if settings["run_mode"] == "live":
-        try:
-            response = httpx.post(f"{pi_base(settings)}/api/stacklight/off", headers=pi_headers(settings), timeout=3)
-            response.raise_for_status()
-        except Exception as exc:  # noqa: BLE001
-            raise HTTPException(502, f"Pi stacklight did not turn off ({exc})") from exc
-    updated = db.update_settings(
-        {"stack_red": False, "stack_amber": False, "stack_green": False, "stack_buzzer": False}
-    )
-    return {**db.lamps_from(updated), "blinking": False, "simulated": settings["run_mode"] == "demo"}
+    try:
+        response = httpx.post(f"{pi_base(settings)}/api/stacklight/off", headers=pi_headers(settings), timeout=3)
+        response.raise_for_status()
+    except Exception as exc:  # noqa: BLE001
+        raise _translate(exc, settings) from exc
+    _probe_cache["at"] = 0.0
+    return response.json()
 
 
 @app.get("/api/telemetry")
 def telemetry(limit: int = 80) -> dict:
     settings = db.get_settings()
-    if settings["run_mode"] == "demo":
-        _tick_demo_telemetry()
-        point = _latest_telemetry(True)
-        history = _history(True, limit)
-        simulated = True
-    else:
-        _pull_live_telemetry(settings)
-        point = _latest_telemetry(False)
-        history = _history(False, limit)
-        simulated = False
-    return {
-        "current": None
-        if point is None
-        else {"temp_c": point["temp_c"], "humidity": point["humidity"], "ts": point["ts"], "simulated": bool(point["simulated"])},
-        "history": history,
-        "simulated": simulated,
-    }
+    caps, err = probe_pi(settings)
+    if err or not caps:
+        return {"current": None, "history": _history(limit), "error": err or pi_unreachable(settings)}
+    point = _latest_telemetry()
+    dht_error = caps.get("dht_error")
+    current = None
+    if not dht_error and point is not None:
+        current = {"temp_c": point["temp_c"], "humidity": point["humidity"], "ts": point["ts"]}
+    return {"current": current, "history": _history(limit), "error": dht_error}
 
 
 @app.get("/api/camera/snapshot")
 def snapshot() -> Response:
     settings = db.get_settings()
-    if settings["run_mode"] == "demo":
-        frame, _bbox = media.render()
-        return Response(content=frame, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
+    caps, err = probe_pi(settings, force=True)
+    if err or not caps:
+        raise HTTPException(503, err or pi_unreachable(settings))
+    if caps.get("camera_error") or not caps.get("camera"):
+        raise HTTPException(503, caps.get("camera_error") or "Camera not found: /dev/video0")
     try:
         response = httpx.get(f"{pi_base(settings)}/api/camera/snapshot", headers=pi_headers(settings), timeout=5)
         response.raise_for_status()
     except Exception as exc:  # noqa: BLE001
-        raise HTTPException(502, f"Pi camera did not return a frame ({exc})") from exc
+        raise _translate(exc, settings) from exc
     return Response(content=response.content, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
 
 
 @app.get("/api/camera/stream")
 async def stream():
     settings = db.get_settings()
-    if settings["run_mode"] == "demo":
-
-        async def demo_frames():
-            while True:
-                frame, _bbox = media.render()
-                yield b"--frame\r\nContent-Type: image/jpeg\r\n\r\n" + frame + b"\r\n"
-                await asyncio.sleep(0.12)
-
-        return StreamingResponse(demo_frames(), media_type="multipart/x-mixed-replace; boundary=frame")
+    caps, err = probe_pi(settings)
+    if err or not caps:
+        raise HTTPException(503, err or pi_unreachable(settings))
+    if caps.get("camera_error") or not caps.get("camera"):
+        raise HTTPException(503, caps.get("camera_error") or "Camera not found: /dev/video0")
 
     async def proxy():
         try:
@@ -796,19 +726,14 @@ async def stream():
                     async for chunk in response.aiter_bytes():
                         yield chunk
         except Exception as exc:  # noqa: BLE001
-            raise HTTPException(502, f"Pi camera stream stopped ({exc})") from exc
+            raise HTTPException(503, caps.get("camera_error") or "Camera not found: /dev/video0") from exc
 
     return StreamingResponse(proxy(), media_type="multipart/x-mixed-replace; boundary=frame")
 
 
 @app.get("/api/detections")
 def detections() -> dict:
-    settings = db.get_settings()
-    if settings["run_mode"] == "demo":
-        item = _demo_detection(settings)
-        _remember_detections([item])
-        return {"detections": [item], "simulated": True}
-    return {"detections": _detections, "simulated": False}
+    return {"detections": _detections}
 
 
 @app.get("/api/skus")
@@ -832,7 +757,7 @@ def create_sku(body: SkuIn) -> dict:
             (sku, name, barcode, uom, ts, ts),
         )
         conn.commit()
-    except _sqlite3.IntegrityError as exc:
+    except sqlite3.IntegrityError as exc:
         raise HTTPException(409, "That SKU already exists") from exc
     row = conn.execute(
         "SELECT s.*, 0 AS samples FROM skus s WHERE s.id = ?",
@@ -859,7 +784,7 @@ def update_sku(sku_id: int, body: SkuIn) -> dict:
             (sku, name, barcode, uom, iso_now(), sku_id),
         )
         conn.commit()
-    except _sqlite3.IntegrityError as exc:
+    except sqlite3.IntegrityError as exc:
         raise HTTPException(409, "That SKU already exists") from exc
     row = conn.execute(
         """
@@ -954,20 +879,20 @@ async def import_skus(file: UploadFile = File(...)) -> dict:
 def sync_skus() -> dict:
     settings = db.get_settings()
     payload = _master_payload()
-    if settings["run_mode"] == "live":
-        try:
-            response = httpx.post(
-                f"{pi_base(settings)}/api/master/sync",
-                headers=pi_headers(settings),
-                json=payload,
-                timeout=5,
-            )
-            response.raise_for_status()
-            remote = response.json()
-        except Exception as exc:  # noqa: BLE001
-            raise HTTPException(502, f"Pi did not publish the master sync ({exc})") from exc
-        return {"ok": True, "simulated": False, "payload": payload, "broker": remote}
-    return {"ok": True, "simulated": True, "payload": payload, "detail": "Simulated master sync"}
+    try:
+        response = httpx.post(
+            f"{pi_base(settings)}/api/master/sync",
+            headers=pi_headers(settings),
+            json=payload,
+            timeout=5,
+        )
+        response.raise_for_status()
+        remote = response.json()
+    except Exception as exc:  # noqa: BLE001
+        raise _translate(exc, settings) from exc
+    if not remote.get("mqtt_published"):
+        raise HTTPException(503, "MQTT broker not reachable")
+    return {"ok": True, "payload": payload, "broker": remote, "detail": "Master sync published"}
 
 
 @app.get("/api/samples")
@@ -993,15 +918,17 @@ def capture(body: CaptureIn) -> dict:
     if sku is None:
         raise HTTPException(404, "SKU was not found")
     settings = db.get_settings()
-    if settings["run_mode"] == "demo":
-        frame, _bbox = media.render()
-    else:
-        try:
-            response = httpx.get(f"{pi_base(settings)}/api/camera/snapshot", headers=pi_headers(settings), timeout=5)
-            response.raise_for_status()
-            frame = response.content
-        except Exception as exc:  # noqa: BLE001
-            raise HTTPException(502, f"Pi camera did not return a frame ({exc})") from exc
+    caps, err = probe_pi(settings, force=True)
+    if err or not caps:
+        raise HTTPException(503, err or pi_unreachable(settings))
+    if caps.get("camera_error") or not caps.get("camera"):
+        raise HTTPException(503, caps.get("camera_error") or "Camera not found: /dev/video0")
+    try:
+        response = httpx.get(f"{pi_base(settings)}/api/camera/snapshot", headers=pi_headers(settings), timeout=5)
+        response.raise_for_status()
+        frame = response.content
+    except Exception as exc:  # noqa: BLE001
+        raise _translate(exc, settings) from exc
     ts = iso_now()
     cur = conn.execute(
         "INSERT INTO samples (sku_id, image_path, bbox, created_at) VALUES (?, ?, NULL, ?)",
@@ -1056,6 +983,14 @@ def train(sku_id: int | None = None) -> dict:
             raise HTTPException(400, "Annotate at least one frame before training")
     if not samples:
         raise HTTPException(400, "Annotate at least one frame before training")
+    settings = db.get_settings()
+    if settings["inference_mode"] == "remote":
+        if inference_error(settings, force=True):
+            raise HTTPException(503, "Inference worker not found")
+    else:
+        _caps, err = probe_pi(settings, force=True)
+        if err:
+            raise HTTPException(503, err)
     classes = sorted({sample["sku"] for sample in samples})
     conn = db.get_conn()
     conn.execute(
@@ -1068,13 +1003,9 @@ def train(sku_id: int | None = None) -> dict:
     )
     job_id = int(cur.lastrowid)
     conn.commit()
-    settings = db.get_settings()
-    if settings["run_mode"] == "demo":
-        threading.Thread(target=_run_demo_train, args=(job_id, classes, len(samples)), daemon=True).start()
-        return {"ok": True, "job_id": job_id, "simulated": True, "classes": classes, "images": len(samples)}
     blob, classes = _build_dataset_zip(samples)
     threading.Thread(target=_forward_train, args=(job_id, settings, blob), daemon=True).start()
-    return {"ok": True, "job_id": job_id, "simulated": False, "classes": classes, "images": len(samples)}
+    return {"ok": True, "job_id": job_id, "classes": classes, "images": len(samples)}
 
 
 @app.get("/api/train/status")
@@ -1082,96 +1013,24 @@ def train_status() -> dict:
     conn = db.get_conn()
     row = conn.execute("SELECT * FROM train_jobs ORDER BY id DESC LIMIT 1").fetchone()
     if row is None:
-        return {"status": "idle", "progress": 0, "log": "", "simulated": db.get_settings()["run_mode"] == "demo"}
-    item = dict(row)
-    item["simulated"] = db.get_settings()["run_mode"] == "demo"
-    return item
-
-
-@app.post("/api/simulate-noread")
-def simulate_noread(sku_id: int | None = None) -> dict:
-    settings = db.get_settings()
-    started = time.perf_counter()
-    request = {"id": f"noread-{int(time.time() * 1000)}", "result": 0, "barcode": None}
-    if settings["run_mode"] == "live":
-        try:
-            response = httpx.post(
-                f"{pi_base(settings)}/api/simulate-noread",
-                headers=pi_headers(settings),
-                json={"sku_id": sku_id} if sku_id else {},
-                timeout=max(6, settings["identify_delay"] + settings["inference_timeout_ms"] / 1000 + 2),
-            )
-            response.raise_for_status()
-            payload = response.json()
-        except Exception as exc:  # noqa: BLE001
-            raise HTTPException(502, f"Pi did not complete the dry-run ({exc})") from exc
-        return payload | {"simulated": False}
-    time.sleep(0.05)
-    conn = db.get_conn()
-    if sku_id:
-        row = conn.execute("SELECT * FROM skus WHERE id = ?", (sku_id,)).fetchone()
-    else:
-        row = conn.execute("SELECT * FROM skus ORDER BY sku LIMIT 1").fetchone()
-    label = row["sku"] if row else "parcel"
-    detection = {"label": label, "conf": 0.86, "bbox": media.current_bbox(), "simulated": True}
-    _remember_detections([detection])
-    barcode, message = _map_detection(label)
-    latency_ms = round((time.perf_counter() - started) * 1000, 1)
-    ack = {
-        "id": request["id"],
-        "result": 1 if barcode else 0,
-        "barcode": barcode,
-        "message": message,
-        "timestamp": iso_now(),
-    }
-    conn.execute(
-        "INSERT INTO trials (ts, request, response, latency_ms, simulated) VALUES (?, ?, ?, ?, 1)",
-        (iso_now(), json.dumps(request), json.dumps(ack), latency_ms),
-    )
-    conn.commit()
-    device = "CPU: Raspberry Pi 5" if settings["inference_mode"] == "local" else "CUDA: RTX 5090"
-    return {
-        "ok": True,
-        "simulated": True,
-        "request": request,
-        "ack": ack,
-        "detection": detection,
-        "latency_ms": latency_ms,
-        "device": device,
-        "topic": settings["topic_ack"],
-    }
+        return {"status": "idle", "progress": 0, "log": ""}
+    return dict(row)
 
 
 @app.get("/api/responder/trials")
 def trials(limit: int = 20) -> dict:
     settings = db.get_settings()
-    if settings["run_mode"] == "live":
-        try:
-            response = httpx.get(
-                f"{pi_base(settings)}/api/responder/trials",
-                headers=pi_headers(settings),
-                params={"limit": limit},
-                timeout=3,
-            )
-            response.raise_for_status()
-            return response.json() | {"simulated": False}
-        except Exception as exc:  # noqa: BLE001
-            raise HTTPException(502, f"Pi did not return trials ({exc})") from exc
-    conn = db.get_conn()
-    rows = conn.execute("SELECT * FROM trials ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
-    items = []
-    for row in rows:
-        items.append(
-            {
-                "id": row["id"],
-                "ts": row["ts"],
-                "request": json.loads(row["request"]),
-                "response": json.loads(row["response"]),
-                "latency_ms": row["latency_ms"],
-                "simulated": bool(row["simulated"]),
-            }
+    try:
+        response = httpx.get(
+            f"{pi_base(settings)}/api/responder/trials",
+            headers=pi_headers(settings),
+            params={"limit": limit},
+            timeout=3,
         )
-    return {"trials": items, "simulated": True}
+        response.raise_for_status()
+    except Exception as exc:  # noqa: BLE001
+        raise _translate(exc, settings) from exc
+    return response.json()
 
 
 @app.get("/api/inference")
@@ -1193,6 +1052,7 @@ def put_inference(body: InferenceIn) -> dict:
     patch = {k: v for k, v in body.model_dump().items() if v is not None}
     _validate_settings(patch)
     updated = db.update_settings(patch)
+    _infer_cache["at"] = 0.0
     return {
         "inference_mode": updated["inference_mode"],
         "inference_url": updated["inference_url"],
@@ -1204,33 +1064,6 @@ def put_inference(body: InferenceIn) -> dict:
     }
 
 
-def _benchmark_demo(settings: dict) -> dict:
-    if settings["inference_mode"] == "remote":
-        time.sleep(0.028)
-        device = "CUDA: RTX 5090"
-        gpu_name = "RTX 5090"
-    else:
-        time.sleep(0.16)
-        device = "CPU: Raspberry Pi 5"
-        gpu_name = None
-    detection = _demo_detection(settings)
-    _remember_detections([detection])
-    return {
-        "ok": True,
-        "simulated": True,
-        "path": settings["inference_mode"],
-        "status": "ready",
-        "device": device,
-        "gpu_name": gpu_name,
-        "model_loaded": True,
-        "model_path": settings["inference_model"] if settings["inference_mode"] == "local" else settings["inference_model_name"],
-        "latency_ms": None,
-        "detections": [detection],
-        "fallback": bool(settings["inference_fallback"]),
-        "fell_back": False,
-    }
-
-
 @app.post("/api/inference/benchmark")
 def benchmark(body: InferenceIn | None = None) -> dict:
     if body is not None:
@@ -1238,14 +1071,14 @@ def benchmark(body: InferenceIn | None = None) -> dict:
         if patch:
             _validate_settings(patch)
             db.update_settings(patch)
+            _infer_cache["at"] = 0.0
     settings = db.get_settings()
     started = time.perf_counter()
-    if settings["run_mode"] == "demo":
-        result = _benchmark_demo(settings)
-        result["latency_ms"] = round((time.perf_counter() - started) * 1000, 1)
-        return result
-    frame_resp = httpx.get(f"{pi_base(settings)}/api/camera/snapshot", headers=pi_headers(settings), timeout=5)
-    frame_resp.raise_for_status()
+    try:
+        frame_resp = httpx.get(f"{pi_base(settings)}/api/camera/snapshot", headers=pi_headers(settings), timeout=5)
+        frame_resp.raise_for_status()
+    except Exception as exc:  # noqa: BLE001
+        raise _translate(exc, settings) from exc
     frame = frame_resp.content
     timeout = settings["inference_timeout_ms"] / 1000
     fell_back = False
@@ -1268,6 +1101,24 @@ def benchmark(body: InferenceIn | None = None) -> dict:
             )
             response.raise_for_status()
             payload = response.json()
+    except httpx.TransportError as exc:
+        if settings["inference_mode"] == "remote" and settings["inference_fallback"]:
+            fell_back = True
+            try:
+                response = httpx.post(
+                    f"{pi_base(settings)}/api/detect",
+                    headers=pi_headers(settings),
+                    data={"conf": str(settings["inference_conf"]), "route": "local"},
+                    timeout=timeout + 1,
+                )
+                response.raise_for_status()
+                payload = response.json()
+            except Exception as inner:  # noqa: BLE001
+                raise HTTPException(503, "Inference worker not found") from inner
+        elif settings["inference_mode"] == "remote":
+            raise HTTPException(503, "Inference worker not found") from exc
+        else:
+            raise HTTPException(503, pi_unreachable(settings)) from exc
     except Exception as exc:  # noqa: BLE001
         if settings["inference_mode"] == "remote" and settings["inference_fallback"]:
             fell_back = True
@@ -1283,13 +1134,13 @@ def benchmark(body: InferenceIn | None = None) -> dict:
             except Exception as inner:  # noqa: BLE001
                 raise HTTPException(502, f"Remote inference failed and the Pi fallback failed ({inner})") from inner
         else:
-            raise HTTPException(502, f"Inference path did not respond ({exc})") from exc
+            translated = _translate(exc, settings)
+            raise translated from exc
     latency_ms = round((time.perf_counter() - started) * 1000, 1)
-    detections = payload.get("detections") or []
-    _remember_detections(detections)
+    found = payload.get("detections") or []
+    _remember_detections(found)
     return {
         "ok": True,
-        "simulated": False,
         "path": "local" if fell_back else settings["inference_mode"],
         "status": "ready" if payload.get("model_loaded", True) else "degraded",
         "device": payload.get("device"),
@@ -1297,37 +1148,10 @@ def benchmark(body: InferenceIn | None = None) -> dict:
         "model_loaded": payload.get("model_loaded", True),
         "model_path": payload.get("model_path") or settings["inference_model"],
         "latency_ms": payload.get("latency_ms", latency_ms),
-        "detections": detections,
+        "detections": found,
         "fallback": bool(settings["inference_fallback"]),
         "fell_back": fell_back,
-    }
-
-
-def _merge_connect(body: ConnectIn) -> dict:
-    settings = db.get_settings()
-    data = body.model_dump()
-    host = data["pi_host"] or settings["pi_host"]
-    port = data["pi_port"] or settings["pi_port"]
-    token = settings["pi_token"] if data["use_stored_token"] or not data["pi_token"] else data["pi_token"]
-    mqtt_host = data["mqtt_host"] or settings["mqtt_host"]
-    mqtt_port = data["mqtt_port"] or settings["mqtt_port"]
-    username = data["mqtt_username"] if data["mqtt_username"] is not None else settings["mqtt_username"]
-    password = settings["mqtt_password"] if data["use_stored_password"] or not data["mqtt_password"] else data["mqtt_password"]
-    return {
-        "pi_host": host,
-        "pi_port": int(port),
-        "pi_token": token,
-        "mqtt_host": mqtt_host,
-        "mqtt_port": int(mqtt_port),
-        "mqtt_username": username,
-        "mqtt_password": password,
-        "identify_delay": data["identify_delay"] if data["identify_delay"] is not None else settings["identify_delay"],
-        "topic_identify": data["topic_identify"] or settings["topic_identify"],
-        "topic_ack": data["topic_ack"] or settings["topic_ack"],
-        "topic_master": data["topic_master"] or settings["topic_master"],
-        "topic_control": data["topic_control"] or settings["topic_control"],
-        "topic_status": data["topic_status"] or settings["topic_status"],
-        "trainserver_url": data["trainserver_url"] if data["trainserver_url"] is not None else settings["trainserver_url"],
+        "error": payload.get("error"),
     }
 
 
@@ -1335,48 +1159,28 @@ def _merge_connect(body: ConnectIn) -> dict:
 def test_pi(body: ConnectIn) -> dict:
     merged = _merge_connect(body)
     settings = db.get_settings()
-    if settings["run_mode"] == "demo":
-        return {
-            "ok": True,
-            "simulated": True,
-            "host": merged["pi_host"],
-            "port": merged["pi_port"],
-            "capabilities": {
-                "camera": True,
-                "camera_held": True,
-                "device": "/dev/video0",
-                "resolution": "1280x720",
-                "format": "MJPG",
-                "fps": 30,
-                "gpio_stacklight": True,
-                "stacklight_backend": "mock",
-                "dht11": True,
-                "dht_backend": "mock",
-                "mode": settings["station_mode"],
-                "mqtt_connected": False,
-            },
-            "detail": "Simulated Pi handshake",
-        }
+    url = f"http://{merged['pi_host']}:{merged['pi_port']}"
     try:
         response = httpx.get(
-            f"http://{merged['pi_host']}:{merged['pi_port']}/api/capabilities",
+            f"{url}/api/capabilities",
             headers=pi_headers(settings, merged["pi_token"]),
             timeout=3.5,
         )
         response.raise_for_status()
         caps = response.json()
     except Exception as exc:  # noqa: BLE001
+        detail = f"Pi agent not found at {url}"
+        if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 401:
+            detail = f"Pi agent at {url} rejected the API token"
         return {
             "ok": False,
-            "simulated": False,
             "host": merged["pi_host"],
             "port": merged["pi_port"],
-            "detail": f"Pi agent did not respond. Check {merged['pi_host']} port {merged['pi_port']}",
+            "detail": detail,
             "error": str(exc),
         }
     return {
         "ok": True,
-        "simulated": False,
         "host": merged["pi_host"],
         "port": merged["pi_port"],
         "capabilities": caps,
@@ -1387,25 +1191,15 @@ def test_pi(body: ConnectIn) -> dict:
 @app.post("/api/connect/test-broker")
 def test_broker(body: ConnectIn) -> dict:
     merged = _merge_connect(body)
-    settings = db.get_settings()
     probed = _broker_test(merged["mqtt_host"], merged["mqtt_port"], merged["mqtt_username"], merged["mqtt_password"])
     if probed["ok"]:
-        return {"ok": True, "simulated": False, "host": merged["mqtt_host"], "port": merged["mqtt_port"], "detail": probed["detail"]}
-    if settings["run_mode"] == "demo":
-        return {
-            "ok": True,
-            "simulated": True,
-            "host": merged["mqtt_host"],
-            "port": merged["mqtt_port"],
-            "detail": "Simulated broker handshake",
-            "probe": probed["detail"],
-        }
+        return {"ok": True, "host": merged["mqtt_host"], "port": merged["mqtt_port"], "detail": probed["detail"]}
     return {
         "ok": False,
-        "simulated": False,
         "host": merged["mqtt_host"],
         "port": merged["mqtt_port"],
-        "detail": probed["detail"],
+        "detail": "MQTT broker not reachable",
+        "probe": probed["detail"],
     }
 
 
@@ -1431,10 +1225,6 @@ def push_config(body: ConnectIn) -> dict:
     _validate_settings(patch)
     updated = db.update_settings(patch)
     payload = _config_payload(updated)
-    if updated["run_mode"] == "demo":
-        safe = dict(payload)
-        safe["mqtt_password"] = ""
-        return {"ok": True, "simulated": True, "detail": "Config stored for the next live push", "pushed": safe}
     try:
         response = httpx.post(
             f"{pi_base(updated)}/api/config",
@@ -1444,8 +1234,8 @@ def push_config(body: ConnectIn) -> dict:
         )
         response.raise_for_status()
     except Exception as exc:  # noqa: BLE001
-        raise HTTPException(502, f"Pi did not accept the config ({exc})") from exc
-    return {"ok": True, "simulated": False, "detail": "Config pushed to the Pi"}
+        raise _translate(exc, updated) from exc
+    return {"ok": True, "detail": "Config pushed to the Pi"}
 
 
 @app.get("/")

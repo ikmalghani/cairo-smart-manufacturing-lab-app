@@ -1,7 +1,7 @@
 import { Cable, Cpu, Crosshair, Database, Video } from "lucide-react";
 import { useEffect, useState } from "react";
 import { NavLink, Outlet } from "react-router-dom";
-import { getStatus, setRunMode } from "../api";
+import { getStatus } from "../api";
 import type { Status } from "../types";
 
 const NAV = [
@@ -44,15 +44,9 @@ export function Shell() {
     };
   }, []);
 
-  async function changeRun(mode: "demo" | "live") {
-    await setRunMode(mode);
-    const next = await getStatus();
-    setStatus(next);
-  }
-
   const armed = status?.station_mode === "responder";
-  const dot = status?.pi_error && !status.simulated ? "#e5484d" : armed ? "#4cc38a" : "#e5a93c";
-  const modeLabel = status?.pi_error && !status.simulated ? "Pi unreachable" : armed ? "Responder armed" : "UI mode";
+  const dot = status?.pi_error ? "#e5484d" : armed ? "#4cc38a" : "#e5a93c";
+  const modeLabel = status?.pi_error ? status.pi_error : armed ? "Responder armed" : "UI mode";
   const temp = status?.telemetry ? status.telemetry.temp_c.toFixed(1) : "--.-";
   const hum = status?.telemetry ? status.telemetry.humidity.toFixed(0) : "--";
 
@@ -85,43 +79,20 @@ export function Shell() {
             );
           })}
         </nav>
-        <div className="px-3 pb-4 md:mt-auto">
-          <div className="mb-2 px-1 text-[12px] text-muted">Operation</div>
-          <div className="grid grid-cols-2 gap-1 rounded-[8px] bg-page p-1">
-            <button
-              type="button"
-              className={`press h-8 rounded-[4px] text-[13px] ${status?.run_mode !== "live" ? "bg-raised text-ink" : "text-secondary"}`}
-              onClick={() => changeRun("demo")}
-            >
-              Demo
-            </button>
-            <button
-              type="button"
-              className={`press h-8 rounded-[4px] text-[13px] ${status?.run_mode === "live" ? "bg-raised text-ink" : "text-secondary"}`}
-              onClick={() => changeRun("live")}
-            >
-              Live
-            </button>
-          </div>
-        </div>
       </aside>
       <div className="flex min-h-0 min-w-0 flex-1 flex-col">
         <header className="flex h-12 shrink-0 items-center gap-4 border-b border-[rgba(237,237,237,0.08)] px-4 md:px-6">
           <span className="live-dot h-2 w-2 shrink-0 rounded-full" style={{ background: dot }} />
-          <span className="shrink-0">{modeLabel}</span>
+          <span className="min-w-0 truncate" title={modeLabel}>
+            {modeLabel}
+          </span>
           <span className="num hidden text-secondary sm:inline">
             {temp} °C
           </span>
           <span className="num hidden text-secondary sm:inline">{hum} %RH</span>
           <span className="ml-auto flex items-center gap-3">
+            {status?.mqtt_error ? <span className="hidden text-[13px] text-secondary lg:inline">{status.mqtt_error}</span> : null}
             <span className="num text-muted">{clock(now)}</span>
-            {status?.simulated ? (
-              <span className="rounded-[8px] border border-[rgba(237,237,237,0.08)] bg-raised px-2.5 py-1 text-[13px] text-secondary">
-                Demo simulation
-              </span>
-            ) : (
-              <span className="num text-secondary">Live</span>
-            )}
           </span>
         </header>
         {error ? (

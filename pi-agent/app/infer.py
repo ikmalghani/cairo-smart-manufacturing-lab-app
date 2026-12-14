@@ -73,30 +73,42 @@ def _remote(jpeg: bytes, conf: float, config: dict, started: float) -> dict:
 
 def _local(jpeg: bytes, conf: float, config: dict, started: float) -> dict:
     path = config.get("inference_model") or "/opt/vision-identify/models/detector.pt"
-    detections, loaded = _yolo(jpeg, conf, path)
-    if not loaded:
-        detections = _mock(jpeg, config, conf)
+    if not jpeg:
+        device, gpu = device_label(False)
+        return {
+            "detections": [],
+            "latency_ms": round((__import__("time").perf_counter() - started) * 1000, 1),
+            "device": device,
+            "gpu_name": gpu,
+            "model_loaded": False,
+            "model_path": path,
+            "error": "Camera not found: /dev/video0",
+            "fell_back": False,
+        }
+    detections, loaded, error = _yolo(jpeg, conf, path)
     device, gpu = device_label(loaded)
-    return {
+    payload = {
         "detections": detections,
         "latency_ms": round((__import__("time").perf_counter() - started) * 1000, 1),
         "device": device,
         "gpu_name": gpu,
         "model_loaded": loaded,
         "model_path": path,
-        "simulated": not loaded,
         "fell_back": False,
     }
+    if error:
+        payload["error"] = error
+    return payload
 
 
-def _yolo(jpeg: bytes, conf: float, path: str) -> tuple[list[dict], bool]:
+def _yolo(jpeg: bytes, conf: float, path: str) -> tuple[list[dict], bool, str | None]:
     global _model, _model_path
     if not Path(path).is_file():
-        return [], False
+        return [], False, f"Model not found: {path}"
     try:
         from ultralytics import YOLO
     except Exception:
-        return [], False
+        return [], False, "Ultralytics is not installed"
     if _model is None or _model_path != path:
         _model = YOLO(path)
         _model_path = path
@@ -124,12 +136,4 @@ def _yolo(jpeg: bytes, conf: float, path: str) -> tuple[list[dict], bool]:
                     ],
                 }
             )
-    return found, True
-
-
-def _mock(jpeg: bytes, config: dict, conf: float) -> list[dict]:
-    barcodes = config.get("barcodes") or []
-    label = barcodes[0]["sku"] if barcodes else "parcel"
-    if conf > 0.99:
-        return []
-    return [{"label": label, "conf": 0.81, "bbox": [0.36, 0.42, 0.58, 0.68], "simulated": True}]
+    return found, True, None
