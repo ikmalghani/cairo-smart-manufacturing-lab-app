@@ -22,13 +22,10 @@ DEFAULTS = {
     "topic_control": "WMS/vision/identify/control",
     "topic_status": "WMS/vision/identify/status",
     "trainserver_url": "http://10.20.21.15:7861",
-    "inference_mode": "local",
     "inference_url": "http://10.20.21.15:8095",
-    "inference_model": "/opt/vision-identify/models/detector.pt",
-    "inference_model_name": "yolov8n",
+    "inference_model_name": "detector",
     "inference_conf": 0.40,
     "inference_timeout_ms": 2500,
-    "inference_fallback": True,
     "barcodes": [],
 }
 
@@ -68,9 +65,15 @@ class Responder:
                 return row.get("barcode")
         return None
 
-    def remember(self, request: dict, response: dict, latency_ms: float) -> None:
+    def remember(self, request: dict, response: dict, latency_ms: float, error: str | None = None) -> None:
         self.trials.appendleft(
-            {"ts": iso_now(), "request": request, "response": response, "latency_ms": latency_ms}
+            {
+                "ts": iso_now(),
+                "request": request,
+                "response": response,
+                "latency_ms": latency_ms,
+                "error": error,
+            }
         )
 
     def publish_master(self, payload: dict) -> bool:
@@ -203,13 +206,11 @@ class Responder:
             time.sleep(delay)
         frame, _bbox = self.grabber.latest()
         started = time.perf_counter()
-        try:
-            scored = detect(frame, conf, config, route="auto")
-        except Exception as exc:  # noqa: BLE001
-            scored = {"detections": [], "device": "unavailable", "error": str(exc)}
+        scored = detect(frame, conf, config)
         detections = scored.get("detections") or []
         label = detections[0]["label"] if detections else None
         barcode = self.barcode_for(label) if label else None
+        error = scored.get("error")
         ack = {
             "id": request.get("id"),
             "result": 1 if barcode else 0,
@@ -221,5 +222,12 @@ class Responder:
         client = self._client
         if client is not None and self.connected:
             client.publish(topic, json.dumps(ack), qos=1)
-        self.remember(request, ack, latency_ms)
-        return {"ack": ack, "detection": detections[0] if detections else None, "latency_ms": latency_ms, "device": scored.get("device"), "topic": topic}
+        self.remember(request, ack, latency_ms, error if isinstance(error, str) else None)
+        return {
+            "ack": ack,
+            "detection": detections[0] if detections else None,
+            "latency_ms": latency_ms,
+            "device": scored.get("device"),
+            "error": error,
+            "topic": topic,
+        }

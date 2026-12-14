@@ -3,12 +3,9 @@
 # the host gpiochip devices and /dev/video0 when the camera is plugged in.
 # The process keeps the camera open and only flips a mode flag between UI
 # and responder. Nothing is installed or edited on the Pi host.
+# Detection is not in this image; frames are sent to the LAN inference worker.
 #
 #   docker compose -f docker-compose.pi.yml up -d --build
-#
-# Hardware-only image, without the YOLOv8 wheels:
-#   docker compose -f docker-compose.pi.yml build --build-arg INSTALL_VISION=0
-#   docker compose -f docker-compose.pi.yml up -d
 
 services:
   pi-agent:

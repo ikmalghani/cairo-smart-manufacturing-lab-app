@@ -16,13 +16,10 @@ SECTION_FIELDS = {
     "identify_delay": ("identify_delay",),
     "inference": (
         "trainserver_url",
-        "inference_mode",
         "inference_url",
-        "inference_model",
         "inference_model_name",
         "inference_conf",
         "inference_timeout_ms",
-        "inference_fallback",
     ),
     "barcodes": ("barcodes",),
 }
@@ -72,9 +69,6 @@ def canonical_config(payload: dict) -> dict:
         "barcodes": barcodes,
         "identify_delay": _round(payload.get("identify_delay"), 3, 0.0),
         "inference_conf": _round(payload.get("inference_conf"), 4, 0.4),
-        "inference_fallback": bool(payload.get("inference_fallback", True)),
-        "inference_mode": _text(payload.get("inference_mode")),
-        "inference_model": _text(payload.get("inference_model")),
         "inference_model_name": _text(payload.get("inference_model_name")),
         "inference_timeout_ms": _port(payload.get("inference_timeout_ms")),
         "inference_url": _text(payload.get("inference_url")),

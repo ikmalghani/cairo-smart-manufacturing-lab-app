@@ -325,15 +325,11 @@ def master_sync(body: dict, authorization: str | None = Header(default=None)) ->
 @app.post("/api/detect")
 def run_detect(
     conf: float = Form(0.40),
-    route: str = Form("auto"),
     authorization: str | None = Header(default=None),
 ) -> dict:
     _auth(authorization)
     frame, _bbox = grabber.latest()
-    try:
-        return detect(frame, conf, responder.config, route=route)
-    except Exception as exc:  # noqa: BLE001
-        raise HTTPException(502, f"Detection failed ({exc})") from exc
+    return detect(frame, conf, responder.config)
 
 
 @app.post("/api/train")
@@ -345,7 +341,7 @@ async def train(dataset: UploadFile = File(...), authorization: str | None = Hea
         _train_jobs[job_id] = {"job_id": job_id, "status": "queued", "progress": 0, "log": "", "classes": []}
     url = (responder.config.get("inference_url") or "").rstrip("/")
     trainserver = (responder.config.get("trainserver_url") or "").rstrip("/")
-    target = url + "/train" if responder.config.get("inference_mode") == "remote" and url else ""
+    target = url + "/train" if url else ""
     if not target and trainserver:
         target = trainserver if trainserver.endswith("/train") else trainserver + "/train"
 
@@ -353,7 +349,7 @@ async def train(dataset: UploadFile = File(...), authorization: str | None = Hea
         if not target:
             with _train_lock:
                 _train_jobs[job_id]["status"] = "failed"
-                _train_jobs[job_id]["log"] = "No remote trainer is configured and local Ultralytics is not running in this process"
+                _train_jobs[job_id]["log"] = "Inference worker not found"
             return
         import httpx
 

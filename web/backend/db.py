@@ -28,13 +28,10 @@ DEFAULTS: dict[str, object] = {
     "topic_control": "WMS/vision/identify/control",
     "topic_status": "WMS/vision/identify/status",
     "trainserver_url": "http://10.20.21.15:7861",
-    "inference_mode": "local",
     "inference_url": "http://10.20.21.15:8095",
-    "inference_model": "/opt/vision-identify/models/detector.pt",
-    "inference_model_name": "yolov8n",
+    "inference_model_name": "detector",
     "inference_conf": 0.40,
     "inference_timeout_ms": 2500,
-    "inference_fallback": True,
 }
 
 _lock = threading.RLock()
@@ -123,6 +120,9 @@ def init(conn: sqlite3.Connection) -> None:
     )
     _drop_synthetic_column(conn, "telemetry")
     _drop_synthetic_column(conn, "trials")
+    conn.execute(
+        "DELETE FROM settings WHERE key IN ('inference_mode', 'inference_model', 'inference_fallback')"
+    )
     conn.commit()
 
 

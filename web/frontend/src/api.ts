@@ -54,7 +54,7 @@ export const blinkLamps = () => request<{ ok: boolean }>("/api/stacklight/blink"
 export const lampsOff = () => request<Status["stacklight"]>("/api/stacklight/off", { method: "POST" });
 export const getTelemetry = () =>
   request<{ current: TelemetryPoint | null; history: TelemetryPoint[]; error: string | null }>("/api/telemetry");
-export const getDetections = () => request<{ detections: Detection[] }>("/api/detections");
+export const getDetections = () => request<{ detections: Detection[]; error?: string | null }>("/api/detections");
 export const listSkus = (q?: string) => request<{ skus: Sku[] }>(`/api/skus${q ? `?q=${encodeURIComponent(q)}` : ""}`);
 export const createSku = (body: { sku: string; name: string; barcode: string; uom: string }) =>
   request<Sku>("/api/skus", { method: "POST", body: JSON.stringify(body) });

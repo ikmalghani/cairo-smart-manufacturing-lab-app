@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { useOutletContext } from "react-router-dom";
 import { activateModel, benchmark, getSettings, importModel, listModels, saveInference } from "../api";
 import type { OutletContext } from "../components/Shell";
-import { Button, Field, Notice, Switch, TextInput } from "../components/ui";
+import { Button, Field, Notice, TextInput } from "../components/ui";
 import type { Benchmark, WorkerModel } from "../types";
 
 function formatSize(bytes: number) {
@@ -16,12 +16,9 @@ function formatWhen(value: string) {
 }
 
 export function InferencePage() {
-  const [mode, setMode] = useState<"local" | "remote">("local");
   const [url, setUrl] = useState("http://10.20.21.15:8095");
-  const [modelPath, setModelPath] = useState("/opt/vision-identify/models/detector.pt");
   const [conf, setConf] = useState("0.40");
   const [timeoutMs, setTimeoutMs] = useState("2500");
-  const [fallback, setFallback] = useState(true);
   const [models, setModels] = useState<WorkerModel[]>([]);
   const [workerError, setWorkerError] = useState<string | null>(null);
   const [importName, setImportName] = useState("");
@@ -47,12 +44,9 @@ export function InferencePage() {
   useEffect(() => {
     getSettings()
       .then((settings) => {
-        setMode(settings.inference_mode);
         setUrl(settings.inference_url);
-        setModelPath(settings.inference_model);
         setConf(settings.inference_conf.toFixed(2));
         setTimeoutMs(String(settings.inference_timeout_ms));
-        setFallback(settings.inference_fallback);
       })
       .catch((err: unknown) => setError(err instanceof Error ? err.message : "Could not load inference settings"));
     refreshModels().catch(() => undefined);
@@ -64,12 +58,9 @@ export function InferencePage() {
 
   function payload() {
     return {
-      inference_mode: mode,
       inference_url: url,
-      inference_model: modelPath,
       inference_conf: Number(conf),
       inference_timeout_ms: Number(timeoutMs),
-      inference_fallback: fallback,
     };
   }
 
@@ -138,38 +129,12 @@ export function InferencePage() {
         <div>
           <h1 className="font-medium">Object detection</h1>
           <p className="mt-2 max-w-xl text-secondary">
-            Choose where NOREAD frames are scored. Remote calls time out inside the WMS window and can fall back to the Pi.
+            NOREAD frames are scored on the LAN worker. The call times out inside the WMS window. If the worker does not answer, the responder publishes a no read.
           </p>
         </div>
-        <fieldset className="flex flex-col gap-2">
-          <legend className="mb-2 font-medium">Execution path</legend>
-          <label className={`flex cursor-pointer gap-3 rounded-[8px] border px-3 py-3 ${mode === "local" ? "border-[rgba(237,237,237,0.08)] bg-raised" : "border-transparent"}`}>
-            <input type="radio" name="path" className="mt-1" checked={mode === "local"} onChange={() => setMode("local")} />
-            <span>
-              <span className="block">Local on the Raspberry Pi</span>
-              <span className="mt-1 block text-[13px] text-secondary">Scores with the weights file stored on the Pi</span>
-            </span>
-          </label>
-          <label className={`flex cursor-pointer gap-3 rounded-[8px] border px-3 py-3 ${mode === "remote" ? "border-[rgba(237,237,237,0.08)] bg-raised" : "border-transparent"}`}>
-            <input type="radio" name="path" className="mt-1" checked={mode === "remote"} onChange={() => setMode("remote")} />
-            <span className="min-w-0 flex-1">
-              <span className="block">Remote LAN worker</span>
-              <span className="mt-1 block text-[13px] text-secondary">Scores with the active model in the worker catalog</span>
-              {mode === "remote" ? (
-                <span className="mt-3 block">
-                  <TextInput className="num" value={url} onChange={(event) => setUrl(event.target.value)} aria-label="Remote endpoint URL" />
-                </span>
-              ) : (
-                <span className="num mt-1 block text-[12px] text-secondary">{url}</span>
-              )}
-            </span>
-          </label>
-        </fieldset>
-        {mode === "local" ? (
-          <Field label="Weights file on the Raspberry Pi" hint="Used only when detection runs on the Pi. Separate from the worker catalog">
-            <TextInput className="num" value={modelPath} onChange={(event) => setModelPath(event.target.value)} />
-          </Field>
-        ) : null}
+        <Field label="Worker URL">
+          <TextInput className="num" value={url} onChange={(event) => setUrl(event.target.value)} aria-label="Worker URL" />
+        </Field>
         <div>
           <h2 className="font-medium">Worker models</h2>
           <p className="mt-2 text-[13px] text-secondary">
@@ -232,12 +197,8 @@ export function InferencePage() {
             <TextInput className="num" value={timeoutMs} onChange={(event) => setTimeoutMs(event.target.value)} inputMode="numeric" />
           </Field>
         </div>
-        <div className="flex items-center justify-between gap-4 rounded-[8px] bg-raised px-3 py-3">
-          <span>Fallback to Pi on timeout or error</span>
-          <Switch on={fallback} label="Fallback to Pi" onChange={setFallback} />
-        </div>
-        {mode === "remote" && status?.inference_error ? <Notice tone="err">{status.inference_error}</Notice> : null}
-        {mode === "local" && status?.pi_error ? <Notice tone="err">{status.pi_error}</Notice> : null}
+        {status?.inference_error ? <Notice tone="err">{status.inference_error}</Notice> : null}
+        {status?.pi_error ? <Notice tone="err">{status.pi_error}</Notice> : null}
         {notice ? <Notice tone="ok">{notice}</Notice> : null}
         {error ? <Notice tone="err">{error}</Notice> : null}
         <div className="flex gap-2">
@@ -268,7 +229,7 @@ export function InferencePage() {
               <dt className="text-secondary">Model</dt>
               <dd className="num break-all">{result.model_loaded ? result.model_path : "Not loaded"}</dd>
               <dt className="text-secondary">Path</dt>
-              <dd className="num">{result.fell_back ? "Fell back to Pi" : result.path}</dd>
+              <dd className="num">{result.path}</dd>
             </dl>
           </>
         ) : (

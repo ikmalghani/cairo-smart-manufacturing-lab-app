@@ -11,9 +11,8 @@ COPY requirements.txt .
 # GPU image: pass a CUDA wheel index so torch is installed first.
 #   docker compose build --build-arg TORCH_INDEX=https://download.pytorch.org/whl/cu124
 ARG TORCH_INDEX=
-ARG INSTALL_VISION=1
 RUN pip install --no-cache-dir -r requirements.txt \
-    && if [ "$INSTALL_VISION" = "1" ]; then pip install --no-cache-dir ultralytics==8.3.49; fi \
+    && pip install --no-cache-dir ultralytics==8.3.49 \
     && if [ -n "$TORCH_INDEX" ]; then pip install --no-cache-dir torch torchvision --index-url "$TORCH_INDEX"; fi
 
 COPY app /app/app

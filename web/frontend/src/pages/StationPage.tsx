@@ -10,6 +10,7 @@ import type { Detection, TelemetryPoint } from "../types";
 export function StationPage() {
   const { status, refresh } = useOutletContext<OutletContext>();
   const [detections, setDetections] = useState<Detection[]>([]);
+  const [detectError, setDetectError] = useState<string | null>(null);
   const [history, setHistory] = useState<TelemetryPoint[]>([]);
   const [busy, setBusy] = useState(false);
 
@@ -20,6 +21,7 @@ export function StationPage() {
         const [boxes, tele] = await Promise.all([getDetections(), getTelemetry()]);
         if (!stop) {
           setDetections(boxes.detections);
+          setDetectError(boxes.error ?? null);
           setHistory(tele.history);
         }
       } catch {
@@ -60,6 +62,7 @@ export function StationPage() {
           <div className="min-w-0">
             <h1 className="font-medium">Live camera</h1>
             <p className="num text-[12px] text-muted">{cameraError ? cameraError : "1280×720 MJPG"}</p>
+            {detectError && !cameraError ? <p className="text-[12px] text-secondary">{detectError}</p> : null}
           </div>
           <div className="ml-auto flex rounded-[8px] bg-raised p-1" role="group" aria-label="Camera mode">
             <button

@@ -39,7 +39,6 @@ export type Status = {
   dht_error: string | null;
   mqtt_connected: boolean;
   mqtt_error: string | null;
-  inference_mode: "local" | "remote";
   inference_error: string | null;
   detection: Detection | null;
   server_time: string;
@@ -61,13 +60,10 @@ export type Settings = {
   topic_control: string;
   topic_status: string;
   trainserver_url: string;
-  inference_mode: "local" | "remote";
   inference_url: string;
-  inference_model: string;
   inference_model_name: string;
   inference_conf: number;
   inference_timeout_ms: number;
-  inference_fallback: boolean;
 };
 
 export type Sku = {
@@ -119,8 +115,7 @@ export type Benchmark = {
   model_path: string;
   latency_ms: number;
   detections: Detection[];
-  fallback: boolean;
-  fell_back: boolean;
+  model_name?: string | null;
   error?: string | null;
 };
 

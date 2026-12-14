@@ -1,24 +1,168 @@
 # UTM station
 
-LAN workstation for the UTM Raspberry Pi sorting station. Three services, three machines if you want them that way: the web console on any host, the Pi agent on the Raspberry Pi 5, and an optional inference worker on a faster CPU or GPU box.
+LAN workstation for the UTM Raspberry Pi sorting station. Three services, usually on three machines: the web console, the Pi agent, and an inference worker. This repository runs with Docker Compose on your own network. It is not a hosted app.
 
-This repository is meant to run with Docker Compose on your own network. It is not a hosted app.
+The console only shows measurements from the Pi, the broker, and the inference worker. When one of those is missing, the screen stays empty and names what was not found. There is no demo mode and no simulated telemetry.
 
-The console only shows measurements from the Pi, the broker, and the inference worker. When one of those is missing, the screen stays empty and names what was not found. Nothing in this stack is installed or edited on the Pi host, the WMS broker, or the existing vision-identify service.
+## Architecture
 
-## Layout
+| Service | Where it runs | Port | What it owns |
+| --- | --- | --- | --- |
+| `web/` | Any LAN machine | `8080` | React console, FastAPI, SQLite at `/data/station.db` on the `station-data` volume |
+| `pi-agent/` | Raspberry Pi 5 | `8090` | Camera, stacklight, DHT11, ASM NOREAD responder. Host networking, privileged |
+| `inference-worker/` | A CPU or GPU machine | `8095` | YOLOv8n detect and train. Optional NVIDIA overlay |
 
-| Path | What it is | Default port |
-| --- | --- | --- |
-| `web/` | React console and FastAPI + SQLite API | `8080` |
-| `pi-agent/` | Camera, stacklight, DHT11, ASM NOREAD responder | `8090` |
-| `inference-worker/` | YOLOv8n detect and train | `8095` |
+The Pi does not run a detector. Every scored frame goes to the worker URL saved on Connect (`http://<worker>:8095` by default). If that call times out or the worker is unreachable, the responder publishes a no read and keeps the error on the trial.
 
-SQLite lives at `/data/station.db` inside the web container. MQTT passwords and API tokens are saved there, not in source.
+Default addresses:
 
-## 1. Web console on any LAN machine
+| Setting | Value |
+| --- | --- |
+| Pi host | `10.20.21.18` |
+| Pi port | `8090` |
+| Broker host | `10.20.21.15` |
+| Broker port | `1883` |
+| Broker user | `asm-service` |
+| Broker password | empty until entered |
+| Worker URL | `http://10.20.21.15:8095` |
+| Identify delay | `2.0` s |
+| Confidence | `0.40` |
+| Inference timeout | `2500` ms |
+| Default trained model name | `app-trained` |
+| Legacy trainserver | `http://10.20.21.15:7861` |
 
-From the repository root:
+## Running next to the existing line
+
+Nothing in this stack is installed or edited on the Pi host, in `/etc/stacklight/gpio.conf`, in the WMS broker, or in the ASM. Read-only mounts, device access through privileged mode, and host networking are the only host contact.
+
+The existing `vision-identify` service also opens `/dev/video0`. Stop it before starting the Pi agent, or the camera stays busy:
+
+```bash
+sudo systemctl disable --now vision-identify
+cd pi-agent
+docker compose -f docker-compose.pi.yml up -d --build
+```
+
+To give the camera back to the original service, stop the agent and start vision-identify again:
+
+```bash
+cd pi-agent
+docker compose -f docker-compose.pi.yml stop
+sudo systemctl enable --now vision-identify
+```
+
+While the Pi agent container is running it holds the four stacklight GPIO lines (consumer `utm-pi-agent`). The host `stacklight` CLI cannot drive those pins until the container stops and the kernel releases them. If something else already holds the lines at start, capabilities report `Stacklight not found: GPIO lines busy (held by <consumer>)` and this app leaves them alone.
+
+The MQTT client id is `utm-pi-agent`, so this process does not take over another client's session on the broker. In UI mode it does not answer NOREAD messages.
+
+## Stacklight
+
+Outputs are active-low: drive the line low to turn the lamp on.
+
+| Lamp | BCM line on the RP1 gpiochip |
+| --- | --- |
+| Red | 7 |
+| Amber | 8 |
+| Green | 25 |
+| Buzzer | 16 |
+
+The agent picks the gpiochip by label `pinctrl-rp1`, not by number. Current kernels expose that chip as `/dev/gpiochip0`; older ones as `/dev/gpiochip4`. It requests the lines with the kernel GPIO character device v2 ioctl (the same ABI as libgpiod 2) and holds the request for the life of the process. `/health` and `/api/capabilities` report `stacklight_backend` `gpiochip` (or `gpiod` if that Python module is installed) or `stacklight_error` with the reason.
+
+If no RP1 chip is visible and a `stacklight` or `pinctrl` binary is already on `PATH` inside the container, those are optional fallbacks: `stacklight on|off <name>`, then `stacklight set <name> 1|0`, then `pinctrl set <pin> op dl|dh`.
+
+```bash
+curl -s http://127.0.0.1:8090/health
+curl -s http://127.0.0.1:8090/api/capabilities
+curl -s -X POST http://127.0.0.1:8090/api/stacklight \
+  -H 'Content-Type: application/json' \
+  -d '{"red": true}'
+curl -s -X POST http://127.0.0.1:8090/api/stacklight/off
+```
+
+## What is missing stays empty
+
+The console names the gap instead of filling it:
+
+- `Pi agent not found at <url>`, or a timeout, connection refused, or rejected token
+- `Stacklight not found: <reason>`
+- `DHT11 not found`
+- `Camera not found: /dev/video0`
+- `MQTT broker not reachable`
+- `Inference worker not found` or `Inference worker timed out`
+
+Controls for a missing device stay disabled.
+
+DHT11 is read from `/sys/bus/iio/devices/iio:device*/in_temp_input` and `in_humidityrelative_input` (milli-units divided by 1000). The Pi compose file bind-mounts `/sys/bus/iio` read-only. The camera is `/dev/video0` (Logitech C270), 1280×720 MJPG. One grabber thread holds it for both the UI and the responder.
+
+## Connect
+
+The page polls the Pi every few seconds. It shows connected or not connected, the URL, the last-seen time, and the failure reason. The Pi agent's own MQTT session is a separate line from the console's broker test.
+
+**Push config to Pi** sends the broker host, port, username, and password, the five topics, the identify delay, the worker URL, confidence, timeout, the selected model name, and the SKU list from the console database. The console and the Pi each hash that payload. The Pi stores the hash with the config it accepted and reports it on `/api/capabilities`. The page then reads **Up to date (pushed …)** or **Not pushed: changes since …** with the sections that differ (`SKU list changed`, `Broker settings changed`, and so on). If the agent has no saved config file, it reads **Not pushed: Pi config was lost**. The MQTT password is part of the hash and is never returned by the API.
+
+Editing or importing SKUs marks the push state not pushed. Nothing is sent until you push. Do not use **Sync with Pi / WMS master** while vision-identify or the WMS is live on the same broker: that button publishes a full barcode sync on `WMS/asm/master/barcode`.
+
+## SKU database
+
+Products live in the console SQLite database, not on the Pi, until you push config. Import accepts:
+
+- A list of `{sku, name, barcode, uom}` objects
+- `{"skus": [ ... ]}`
+- `{"barcodes": [{sku, barcode, uom, name?}]}` (a WMS master payload)
+- A vision-identify `classes.json` file: a JSON list of class name strings, or `{"classes": ["SKU-A", "SKU-B"]}`. Each name becomes a SKU. The barcode is left blank if the file has none, and a later import of the same SKU does not wipe a barcode you already typed.
+
+The predicted label must equal the SKU string before the responder will ack a barcode.
+
+## Responder
+
+In responder mode the agent subscribes to:
+
+- `ASM/wms/barcode/identify`
+- `WMS/asm/master/barcode`
+- `WMS/vision/identify/control`
+
+A NOREAD is `{id, result: 0, barcode: null}` on `ASM/wms/barcode/identify`. The agent waits `identify_delay` (default 2.0 s), takes the latest frame from the shared grabber, and `POST`s it to `<worker>/detect`. The call is capped so the ack is published inside the WMS 5 second window. The first detection label must match a SKU. The ack on `ASM/wms/barcode/identify/ack` is `{id, result, barcode, message, timestamp}` with `result: 1` only when a barcode was found. Otherwise `message` is `no read` and `barcode` is null. The trial stores the worker error when the call failed.
+
+`WMS/vision/identify/control` accepts `{"mode":"responder"}`, `{"mode":"ui"}`, `{"command":"arm"}`, or `{"command":"disarm"}`.
+
+In ASM Settings, **3rd Party Camera Setup** must be on or the line will not send NOREAD messages to this agent.
+
+Recent trials, including errors:
+
+```bash
+curl -s http://127.0.0.1:8090/api/responder/trials
+```
+
+The same path is proxied by the console at `/api/responder/trials`.
+
+The stacklight shows green when the broker is connected and the responder is armed, and amber when idle.
+
+## Inference worker and named models
+
+Weights are files in the worker volume at `/data/models/<name>.pt`. `catalog.json` records each name as `trained` (written by a training job from this app) or `imported` (uploaded from the Inference page, or any `.pt` already in that directory that this app did not record).
+
+On first start, an existing `/data/models/detector.pt` — including one copied in by hand — is registered as imported model `detector` and stays the active model until you choose another. The app never deletes an imported file and will not overwrite it. Training aimed at an imported name is refused before the job starts. Training aimed at a new name creates it. The Capture page defaults that name to `app-trained`, not `detector`. Training aimed at a name that is already `trained` replaces that file only after new weights exist.
+
+**Use this model** selects what `/detect` and `/health` load. **Import** uploads a `.pt`. If the name is taken, the worker rejects it.
+
+Training writes `data.yaml` with an absolute `path:` so Ultralytics can find the images. Plan on about 30 to 50 labelled frames per product before the model is useful. Mosaic and heavy augmentation stay off under 60 images.
+
+The station camera overlay asks the worker to score the current frame. Boxes are that result. If the worker is down, the overlay is empty and the page says the worker was not found or timed out.
+
+| Method | Role |
+| --- | --- |
+| `GET /health` | Active model, device, classes |
+| `POST /detect` | Multipart field `frame`, form field `conf` |
+| `GET /models` | Name, origin, size, modified time, classes, which one is active |
+| `POST /models/active` | JSON `{"name": "..."}` |
+| `POST /models/import` | Multipart `file` and form `name` |
+| `POST /train` | Zip with `images/`, `labels/`, `classes.json`, and form `model_name` |
+| `GET /train/status` | Latest job, or `?job_id=` |
+| `GET /model` | The active weights file |
+
+## Deploy
+
+Console, from the repository root:
 
 ```bash
 docker compose up -d --build
@@ -26,17 +170,31 @@ docker compose up -d --build
 
 Open `http://<this-machine>:8080`.
 
-Until the Pi agent answers, the status bar reads **Pi agent not found at http://&lt;host&gt;:&lt;port&gt;**. Camera, stacklight, and DHT11 controls stay disabled. Set the Pi and broker on the Connect page and use **Push config to Pi** once the agent is up.
+Pi agent, on the Pi, after vision-identify is stopped:
 
-### What each page does
+```bash
+cd pi-agent
+docker compose -f docker-compose.pi.yml up -d --build
+```
 
-- **Station** watches the shared camera, switches **UI mode** and **Responder mode**, drives the stacklight, and plots DHT11 temperature and humidity on one chart.
-- **Capture & train** picks or creates a SKU, snaps a frame from the Pi camera, marks it with two clicks, and starts YOLOv8n training. Snap stays disabled until `/dev/video0` is open. Real NOREAD requests still arrive on the broker; the console does not invent them.
-- **SKU database** is the barcode catalog: search, add, edit, delete, JSON import and export, and **Sync with Pi / WMS master**. The sync body is `{id, syncType, barcodes:[{sku, uom, barcode, qtyPerUom}]}`.
-- **Inference** selects local weights on the Pi (`/opt/vision-identify/models/detector.pt`) or a remote worker URL. Confidence defaults to `0.40`. Timeout defaults to `2500` ms so the call stays inside the WMS 5 second NOREAD window. Fallback to the Pi is on by default. **Test connection and benchmark** reports device, model, and round-trip latency.
-- **Connect** stores the Pi agent (`10.20.21.18:8090`) and the WMS broker (`10.20.21.15:1883`, user `asm-service`). The password field starts empty. The page polls the agent and shows connected or not connected, the URL, the last-seen time, and the failure reason (timed out, connection refused, or rejected token). The Pi's own MQTT session is shown separately. Push state compares a hash of the console payload (broker, topics, identify delay, inference settings, and the SKU list) with the hash the Pi stored from the last `POST /api/config`. It reads **Up to date (pushed …)** or **Not pushed: changes since …**, and **Not pushed: Pi config was lost** if the agent has no saved file. SKU edits do not push by themselves and do not publish the WMS master topic; the SKU page links to Connect. The MQTT password is never returned by the API.
+Worker, CPU:
 
-### Develop without Docker
+```bash
+cd inference-worker
+docker compose -f docker-compose.worker.yml up -d --build
+```
+
+Worker, GPU (NVIDIA container toolkit installed). The CUDA wheel replaces the CPU torch package. Example index is CUDA 12.4:
+
+```bash
+cd inference-worker
+docker compose -f docker-compose.worker.yml build --build-arg TORCH_INDEX=https://download.pytorch.org/whl/cu124
+docker compose -f docker-compose.worker.yml -f docker-compose.gpu.yml up -d
+```
+
+Redeploy the same commands after pulling. The Pi and worker volumes keep SQLite, config, and weights. A hand-copied `detector.pt` stays imported.
+
+### Develop the console without Docker
 
 ```bash
 python3 -m venv .venv
@@ -48,154 +206,6 @@ DATA_DIR=web/data STATION_DB=web/data/station.db STATIC_DIR=web/frontend/dist \
 
 For UI work, run `npm run dev` in `web/frontend`. Vite proxies `/api` to port `8080`.
 
-## 2. Pi agent on the Raspberry Pi
-
-The agent is one process. A single `FrameGrabber` thread holds `/dev/video0` at 1280×720 MJPG, 30 fps. Switching between UI mode and responder mode does not close the camera, so the console can keep streaming while the responder is armed.
-
-On the Pi:
-
-```bash
-cd pi-agent
-docker compose -f docker-compose.pi.yml up -d --build
-```
-
-The compose file uses host networking and `privileged: true`, so the API is `http://<pi>:8090` and the container can see the host's `/dev/gpiochip*` and `/dev/video0` without installing anything on the Pi. A missing camera does not stop the container: capabilities report `Camera not found: /dev/video0`.
-
-DHT11 is read from `/sys/bus/iio/devices/iio:device*/in_temp_input` and `in_humidityrelative_input` (milli-units divided by 1000, with a short retry). The compose file bind-mounts that sysfs tree read-only. If those files are missing and a host `dht11` binary is not on `PATH` inside the container, capabilities report `DHT11 not found` and the chart stays empty.
-
-Stacklight outputs are active-low GPIO (drive the line low to turn the lamp on):
-
-| Lamp | BCM line on the RP1 gpiochip |
-| --- | --- |
-| Red | 7 |
-| Amber | 8 |
-| Green | 25 |
-| Buzzer | 16 |
-
-The agent selects the gpiochip by label, not by number. On current kernels that is `/dev/gpiochip0` labelled `pinctrl-rp1`; on older kernels it is `/dev/gpiochip4` with the same label. It requests the four lines with the kernel GPIO character device v2 (the libgpiod 2 ioctl ABI) as consumer `utm-pi-agent`, logical active meaning lamp on. If the `gpiod` Python module is installed in the image it is used and reported as backend `gpiod`; otherwise the same ioctl path is reported as `gpiochip`.
-
-Lines are taken only when they are free. If another process already holds them, capabilities and `/health` report `Stacklight not found: GPIO lines busy (held by <consumer>)` and the console switches stay disabled. Stopping the container closes the request so the host `stacklight` CLI and vision-identify can use the pins again. The agent does not edit `/etc/stacklight/gpio.conf`, the host CLI, or the vision-identify unit.
-
-If no RP1 chip is visible, and a `stacklight` or `pinctrl` binary happens to be on `PATH` inside the container, those are optional fallbacks. The host CLI form is `stacklight on|off <name>` (and `stacklight set <name> 0|1` for the same logical level). `pinctrl` stays `pinctrl set <pin> op dl|dh`.
-
-Check the backend from the Pi:
-
-```bash
-curl -s http://127.0.0.1:8090/health
-curl -s http://127.0.0.1:8090/api/capabilities
-```
-
-`gpio_stacklight` is true and `stacklight_backend` is `gpiochip` or `gpiod` when the lines were claimed. `stacklight_chip` is the path that was opened. A failure leaves `stacklight_error` set to the reason (permission denied, chip not found, or lines busy).
-
-Turn the red lamp on, then all lamps off:
-
-```bash
-curl -s -X POST http://127.0.0.1:8090/api/stacklight \
-  -H 'Content-Type: application/json' \
-  -d '{"red": true}'
-curl -s -X POST http://127.0.0.1:8090/api/stacklight/off
-```
-
-The MQTT client id is `utm-pi-agent`, so this process does not take over another client's session on `10.20.21.15:1883`. It still subscribes to the existing identify topics. In UI mode it does not answer NOREAD messages.
-
-Build a smaller image without the YOLOv8 wheels:
-
-```bash
-docker compose -f docker-compose.pi.yml build --build-arg INSTALL_VISION=0
-```
-
-### Responder
-
-In responder mode the agent subscribes to:
-
-- `ASM/wms/barcode/identify`
-- `WMS/asm/master/barcode`
-- `WMS/vision/identify/control`
-
-A NOREAD is `{id, result:0, barcode:null}`. The agent waits `identify_delay` (default `2.0` s), takes the latest frame from the shared grabber, and scores it on the remote worker (`POST /detect`) or with local YOLOv8n. If the remote call times out and fallback is on, it scores on the Pi. The predicted class is mapped to a barcode and published on `ASM/wms/barcode/identify/ack` as `{id, result, barcode, message, timestamp}`.
-
-The stacklight shows green when the broker is connected and the responder is armed, and amber when idle. Recent trials are `GET /api/responder/trials`.
-
-`WMS/vision/identify/control` accepts `{"mode":"responder"}`, `{"mode":"ui"}`, `{"command":"arm"}`, or `{"command":"disarm"}`.
-
-Pushing config from the console writes `/data/config.json` on the Pi (mode `0600`). The broker password is whatever the operator typed. It is not in this repository.
-
-## 3. Inference worker on a GPU or CPU machine
-
-CPU:
-
-```bash
-cd inference-worker
-docker compose -f docker-compose.worker.yml up -d --build
-```
-
-GPU (NVIDIA container toolkit installed, CUDA 12.4 wheel as an example):
-
-```bash
-docker compose -f docker-compose.worker.yml build --build-arg TORCH_INDEX=https://download.pytorch.org/whl/cu124
-docker compose -f docker-compose.worker.yml -f docker-compose.gpu.yml up -d
-```
-
-The CUDA wheel is installed after Ultralytics so it replaces the CPU torch package. `GET /health` then reports `CUDA: <gpu name>`.
-
-Weights are files in the worker volume at `/data/models/<name>.pt`. `catalog.json` next to them records each name as `trained` (written by a training job from this app) or `imported` (uploaded from the Inference page, or any `.pt` already in that directory that this app did not record). On first start, an existing `/data/models/detector.pt` is registered as imported model `detector` and stays the active model until you choose another. The app never deletes an imported file and will not overwrite it. Training to an imported name is refused before the job starts. Training to a new name creates it. Training to a name that is already `trained` replaces that file only.
-
-The Inference page lists name, origin, size, modified time, and classes when the weights can be loaded. **Use this model** selects the file `/detect` and `/health` load, and that choice is stored in the catalog. **Import** uploads a `.pt`. If the name is taken, the worker rejects it and the page shows the reason. The old free-text model name is gone. **Weights file on the Raspberry Pi** is shown only for local detection and is the path on the Pi, not a worker catalog entry.
-
-Capture & train asks for a **Target model**. The default is `app-trained`, not `detector`, so the imported production file is left alone. If you type an imported name, the button stays disabled and the page says to choose a different name.
-
-| Method | Role |
-| --- | --- |
-| `GET /health` | `{status, device, gpu_name, model_loaded, model_path, model_name, classes}` for the active model |
-| `POST /detect` | Multipart JPEG or PNG field `frame`, form field `conf`. Scores the active model. |
-| `GET /models` | `{active, models:[{name, origin, size, modified, classes, active}]}` |
-| `POST /models/active` | JSON `{name}`. Persists the model `/detect` loads. |
-| `POST /models/import` | Multipart `file` plus form `name`. Rejects a name that already exists. |
-| `POST /train` | Zip with `images/`, `labels/`, and `classes.json`, plus form `model_name` (default `app-trained`). Refuses an imported target before training starts. Mosaic and heavy augmentation turn off under 60 images. |
-| `GET /train/status` | Latest job, or `?job_id=` |
-| `GET /model` | The active weights file |
-
-Point the console's remote URL at `http://<worker>:8095`.
-
-Redeploy the worker after pulling this change. The volume already holding `detector.pt` is kept:
-
-```bash
-cd inference-worker
-docker compose -f docker-compose.worker.yml build --build-arg TORCH_INDEX=https://download.pytorch.org/whl/cu124
-docker compose -f docker-compose.worker.yml -f docker-compose.gpu.yml up -d
-```
-
-CPU-only machines omit the GPU overlay and the CUDA build arg:
-
-```bash
-cd inference-worker
-docker compose -f docker-compose.worker.yml up -d --build
-```
-
-Redeploy the console from the repository root:
-
-```bash
-docker compose up -d --build
-```
-
-## Defaults
-
-| Setting | Value |
-| --- | --- |
-| Pi host | `10.20.21.18` |
-| Pi port | `8090` |
-| Broker host | `10.20.21.15` |
-| Broker port | `1883` |
-| Broker user | `asm-service` |
-| Broker password | empty until entered |
-| Identify delay | `2.0` s |
-| Local weights on the Pi | `/opt/vision-identify/models/detector.pt` |
-| Default trained model name | `app-trained` |
-| Confidence | `0.40` |
-| Inference timeout | `2500` ms |
-| Fallback to Pi | on |
-| Legacy trainserver | `http://10.20.21.15:7861` |
-
 ## Topics
 
 - `ASM/wms/barcode/identify`
@@ -204,27 +214,18 @@ docker compose up -d --build
 - `WMS/vision/identify/control`
 - `WMS/vision/identify/status`
 
-## Notes
+## Troubleshooting
 
-The LAN is treated as trusted: the console reaches the Pi and the broker over the addresses you save. Leave the Pi API token empty only on a network you control, or set a token on Connect and push it.
+**PowerShell.** `curl` in Windows PowerShell is `Invoke-WebRequest`. Use `curl.exe` when you paste the commands above, or call `Invoke-RestMethod`.
 
-Redeploy the Pi agent after pulling this change. Build the image without the vision wheels, then start that image:
+**The Pi cannot reach the worker, or the worker cannot reach the Pi.** The Pi is on `10.20.21.x`. If the worker or the console sits on another subnet, both directions must route. From the Pi, `curl.exe` is not relevant; use `curl -sv http://<worker>:8095/health`. From the worker, `curl -sv http://10.20.21.18:8090/health`. A timeout here is a route or firewall problem, not an empty model.
 
-```bash
-cd pi-agent
-docker compose -f docker-compose.pi.yml build --build-arg INSTALL_VISION=0
-docker compose -f docker-compose.pi.yml up -d
-```
+**NOREAD never arrives.** Confirm responder mode is armed, the broker test on Connect succeeded, the Pi MQTT line says connected, and ASM **3rd Party Camera Setup** is on.
 
-Redeploy the console from the repository root:
+**Trials.** On the Pi, `curl -s http://127.0.0.1:8090/api/responder/trials`. Each item has the request, the ack, `latency_ms`, and `error` when the worker did not score the frame.
 
-```bash
-docker compose up -d --build
-```
+**Camera busy.** Stop `vision-identify` before starting the agent. `/api/capabilities` then reports whether `/dev/video0` is held.
 
-The inference worker, when you use one, is unchanged in how you start it:
+**Stacklight busy.** Another consumer still holds the lines. Stop that process or stop this container. Do not edit the host gpio config.
 
-```bash
-cd inference-worker
-docker compose -f docker-compose.worker.yml up -d --build
-```
+The LAN is treated as trusted. Leave the Pi API token empty only on a network you control, or set a token on Connect and push it. Passwords and tokens are stored in the station database and in `/data/config.json` on the Pi (mode `0600`). They are not in this repository.

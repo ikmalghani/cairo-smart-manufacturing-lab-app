@@ -102,12 +102,18 @@ def verify_web() -> None:
 
         saved = client.put(
             "/api/inference",
-            json={"inference_mode": "remote", "inference_conf": 0.4, "inference_timeout_ms": 2500, "inference_fallback": True},
+            json={"inference_url": "http://10.20.21.15:8095", "inference_conf": 0.4, "inference_timeout_ms": 2500},
         ).json()
-        check("inference save", saved["inference_mode"] == "remote" and saved["inference_timeout_ms"] == 2500)
+        check(
+            "inference save",
+            saved["inference_url"] == "http://10.20.21.15:8095"
+            and saved["inference_timeout_ms"] == 2500
+            and "inference_mode" not in saved
+            and "inference_fallback" not in saved,
+        )
         bench = client.post(
             "/api/inference/benchmark",
-            json={"inference_mode": "local", "inference_conf": 0.4, "inference_timeout_ms": 2500, "inference_fallback": True},
+            json={"inference_conf": 0.4, "inference_timeout_ms": 2500},
         )
         check("benchmark needs pi", bench.status_code == 503 and "Pi agent not found" in bench.json()["detail"], bench.text)
 
@@ -236,7 +242,8 @@ def verify_pi() -> None:
             json={
                 "identify_delay": 0,
                 "barcodes": [{"sku": "UTM-MAIL-300", "barcode": "9551003000018", "uom": "CTN", "qtyPerUom": 1}],
-                "inference_mode": "local",
+                "inference_url": "http://127.0.0.1:1",
+                "inference_timeout_ms": 300,
             },
         )
         trials = client.get("/api/responder/trials").json()["trials"]
@@ -257,13 +264,10 @@ def verify_pi() -> None:
             "topic_control": "WMS/vision/identify/control",
             "topic_status": "WMS/vision/identify/status",
             "trainserver_url": "http://10.20.21.15:7861",
-            "inference_mode": "local",
             "inference_url": "http://10.20.21.15:8095",
-            "inference_model": "/opt/vision-identify/models/detector.pt",
             "inference_model_name": "detector",
             "inference_conf": 0.4,
             "inference_timeout_ms": 2500,
-            "inference_fallback": True,
             "barcodes": [{"sku": "UTM-PUSH-1", "uom": "EA", "barcode": "9551003888881", "qtyPerUom": 1}],
         }
         posted = client.post("/api/config", json=payload)
@@ -280,6 +284,22 @@ def verify_pi() -> None:
         reload_config()
         lost = client.get("/api/capabilities").json()
         check("pi config lost", lost["config_hash"] is None and lost["config_received_at"] is None)
+
+        from app.infer import detect as score_frame
+        from app.main import responder
+
+        empty = score_frame(b"", 0.4, {"inference_url": "http://127.0.0.1:1", "inference_timeout_ms": 300, "identify_delay": 0})
+        check("empty frame", empty["detections"] == [] and empty["error"] == "Camera not found: /dev/video0")
+        missed = score_frame(b"not-a-jpeg", 0.4, {"inference_url": "http://127.0.0.1:1", "inference_timeout_ms": 300, "identify_delay": 0})
+        check("worker down", missed["detections"] == [] and str(missed["error"]).startswith("Inference worker not found"))
+        responder.update_config({"inference_url": "http://127.0.0.1:1", "inference_timeout_ms": 300, "identify_delay": 0, "barcodes": []})
+        noread = responder.handle_noread({"id": "noread-1", "result": 0, "barcode": None})
+        check(
+            "noread no barcode",
+            noread["ack"]["result"] == 0 and noread["ack"]["barcode"] is None and noread["ack"]["message"] == "no read" and noread["error"],
+        )
+        recorded = client.get("/api/responder/trials").json()["trials"]
+        check("trial records error", recorded and recorded[0]["error"] and recorded[0]["response"]["message"] == "no read")
 
 
 def _wait_job(client, job_id: str) -> dict:

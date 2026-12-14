@@ -63,13 +63,10 @@ class SettingsPatch(BaseModel):
     topic_control: str | None = None
     topic_status: str | None = None
     trainserver_url: str | None = None
-    inference_mode: str | None = None
     inference_url: str | None = None
-    inference_model: str | None = None
     inference_model_name: str | None = None
     inference_conf: float | None = None
     inference_timeout_ms: int | None = None
-    inference_fallback: bool | None = None
 
 
 class SkuIn(BaseModel):
@@ -118,13 +115,10 @@ class ConnectIn(BaseModel):
 
 
 class InferenceIn(BaseModel):
-    inference_mode: str | None = None
     inference_url: str | None = None
-    inference_model: str | None = None
     inference_model_name: str | None = None
     inference_conf: float | None = None
     inference_timeout_ms: int | None = None
-    inference_fallback: bool | None = None
 
 
 def _validate_settings(patch: dict) -> None:
@@ -136,8 +130,6 @@ def _validate_settings(patch: dict) -> None:
         raise HTTPException(400, "Broker port is out of range")
     if "identify_delay" in patch and not (0 <= float(patch["identify_delay"]) <= 8):
         raise HTTPException(400, "Identify delay must be between 0 and 8 seconds")
-    if "inference_mode" in patch and patch["inference_mode"] not in ("local", "remote"):
-        raise HTTPException(400, "Inference mode must be local or remote")
     if "inference_conf" in patch and not (0.05 <= float(patch["inference_conf"]) <= 0.95):
         raise HTTPException(400, "Confidence must be between 0.05 and 0.95")
     if "inference_timeout_ms" in patch and not (200 <= int(patch["inference_timeout_ms"]) <= 4500):
@@ -281,8 +273,6 @@ def probe_pi(settings: dict, force: bool = False) -> tuple[dict | None, str | No
 
 
 def inference_error(settings: dict, force: bool = False) -> str | None:
-    if settings.get("inference_mode") != "remote":
-        return None
     url = str(settings.get("inference_url") or "").rstrip("/")
     if not url:
         return "Inference worker not found"
@@ -313,13 +303,10 @@ def _config_payload(settings: dict) -> dict:
         "topic_control": settings["topic_control"],
         "topic_status": settings["topic_status"],
         "trainserver_url": settings["trainserver_url"],
-        "inference_mode": settings["inference_mode"],
         "inference_url": settings["inference_url"],
-        "inference_model": settings["inference_model"],
         "inference_model_name": settings["inference_model_name"],
         "inference_conf": settings["inference_conf"],
         "inference_timeout_ms": settings["inference_timeout_ms"],
-        "inference_fallback": settings["inference_fallback"],
         "barcodes": [
             {"sku": row["sku"], "uom": row["uom"], "barcode": row["barcode"], "qtyPerUom": 1}
             for row in skus
@@ -648,7 +635,6 @@ def status() -> dict:
         "dht_error": dht_error,
         "mqtt_connected": mqtt_connected,
         "mqtt_error": mqtt_error,
-        "inference_mode": settings["inference_mode"],
         "inference_error": inference_error(settings),
         "detection": _detections[0] if _detections else None,
         "server_time": iso_now(),
@@ -810,7 +796,37 @@ async def stream():
 
 @app.get("/api/detections")
 def detections() -> dict:
-    return {"detections": _detections}
+    settings = db.get_settings()
+    caps, err = probe_pi(settings)
+    if err or not caps:
+        return {"detections": [], "error": err or pi_unreachable(settings)}
+    if caps.get("camera_error") or not caps.get("camera"):
+        return {"detections": [], "error": caps.get("camera_error") or "Camera not found: /dev/video0"}
+    try:
+        frame_resp = httpx.get(f"{pi_base(settings)}/api/camera/snapshot", headers=pi_headers(settings), timeout=4)
+        frame_resp.raise_for_status()
+    except Exception as exc:  # noqa: BLE001
+        return {"detections": [], "error": classify_pi_failure(exc, pi_base(settings))[1]}
+    timeout = min(2.5, float(settings["inference_timeout_ms"]) / 1000)
+    url = str(settings.get("inference_url") or "").rstrip("/")
+    if not url:
+        return {"detections": [], "error": "Inference worker not found"}
+    try:
+        response = httpx.post(
+            url + "/detect",
+            files={"frame": ("frame.jpg", frame_resp.content, "image/jpeg")},
+            data={"conf": str(settings["inference_conf"])},
+            timeout=timeout,
+        )
+        response.raise_for_status()
+        payload = response.json()
+    except httpx.TimeoutException:
+        return {"detections": [], "error": "Inference worker timed out"}
+    except Exception:
+        return {"detections": [], "error": "Inference worker not found"}
+    found = payload.get("detections") or []
+    _remember_detections(found)
+    return {"detections": found, "error": payload.get("error")}
 
 
 @app.get("/api/skus")
@@ -925,28 +941,44 @@ async def import_skus(file: UploadFile = File(...)) -> dict:
             )
     elif isinstance(payload, dict) and "skus" in payload:
         items = payload["skus"]
+    elif isinstance(payload, list) and all(isinstance(item, str) for item in payload):
+        items = [{"sku": name, "name": name, "barcode": "", "uom": "EA"} for name in payload]
+    elif isinstance(payload, dict) and isinstance(payload.get("classes"), list):
+        items = [{"sku": str(name), "name": str(name), "barcode": "", "uom": "EA"} for name in payload["classes"]]
     elif isinstance(payload, list):
         items = payload
     else:
-        raise HTTPException(400, "JSON must be a list of products or a master barcode payload")
+        raise HTTPException(400, "JSON must be a list of products, a class list, or a master barcode payload")
     conn = db.get_conn()
     upserted = 0
     for item in items:
+        if isinstance(item, str):
+            item = {"sku": item, "name": item, "barcode": "", "uom": "EA"}
         sku = str(item.get("sku", "")).strip()
         barcode = str(item.get("barcode", "")).strip()
         name = str(item.get("name") or sku).strip()
-        uom = str(item.get("uom") or "EA").strip()
-        if not sku or not barcode:
+        uom = str(item.get("uom") or "EA").strip() or "EA"
+        if not sku:
             continue
         ts = iso_now()
-        conn.execute(
-            """
-            INSERT INTO skus (sku, name, barcode, uom, model_status, created_at, updated_at)
-            VALUES (?, ?, ?, ?, 'untrained', ?, ?)
-            ON CONFLICT(sku) DO UPDATE SET name = excluded.name, barcode = excluded.barcode, uom = excluded.uom, updated_at = excluded.updated_at
-            """,
-            (sku, name, barcode, uom, ts, ts),
-        )
+        if barcode:
+            conn.execute(
+                """
+                INSERT INTO skus (sku, name, barcode, uom, model_status, created_at, updated_at)
+                VALUES (?, ?, ?, ?, 'untrained', ?, ?)
+                ON CONFLICT(sku) DO UPDATE SET name = excluded.name, barcode = excluded.barcode, uom = excluded.uom, updated_at = excluded.updated_at
+                """,
+                (sku, name, barcode, uom, ts, ts),
+            )
+        else:
+            conn.execute(
+                """
+                INSERT INTO skus (sku, name, barcode, uom, model_status, created_at, updated_at)
+                VALUES (?, ?, '', ?, 'untrained', ?, ?)
+                ON CONFLICT(sku) DO UPDATE SET name = excluded.name, updated_at = excluded.updated_at
+                """,
+                (sku, name, uom, ts, ts),
+            )
         upserted += 1
     conn.commit()
     return {"ok": True, "upserted": upserted}
@@ -1163,13 +1195,10 @@ def trials(limit: int = 20) -> dict:
 def get_inference() -> dict:
     settings = db.get_settings()
     return {
-        "inference_mode": settings["inference_mode"],
         "inference_url": settings["inference_url"],
-        "inference_model": settings["inference_model"],
         "inference_model_name": settings["inference_model_name"],
         "inference_conf": settings["inference_conf"],
         "inference_timeout_ms": settings["inference_timeout_ms"],
-        "inference_fallback": settings["inference_fallback"],
     }
 
 
@@ -1180,13 +1209,10 @@ def put_inference(body: InferenceIn) -> dict:
     updated = db.update_settings(patch)
     _infer_cache["at"] = 0.0
     return {
-        "inference_mode": updated["inference_mode"],
         "inference_url": updated["inference_url"],
-        "inference_model": updated["inference_model"],
         "inference_model_name": updated["inference_model_name"],
         "inference_conf": updated["inference_conf"],
         "inference_timeout_ms": updated["inference_timeout_ms"],
-        "inference_fallback": updated["inference_fallback"],
     }
 
 
@@ -1207,76 +1233,38 @@ def benchmark(body: InferenceIn | None = None) -> dict:
         raise _translate(exc, settings) from exc
     frame = frame_resp.content
     timeout = settings["inference_timeout_ms"] / 1000
-    fell_back = False
+    url = str(settings.get("inference_url") or "").rstrip("/")
+    if not url:
+        raise HTTPException(503, "Inference worker not found")
     try:
-        if settings["inference_mode"] == "remote":
-            response = httpx.post(
-                settings["inference_url"].rstrip("/") + "/detect",
-                files={"frame": ("frame.jpg", frame, "image/jpeg")},
-                data={"conf": str(settings["inference_conf"])},
-                timeout=timeout,
-            )
-            response.raise_for_status()
-            payload = response.json()
-        else:
-            response = httpx.post(
-                f"{pi_base(settings)}/api/detect",
-                headers=pi_headers(settings),
-                data={"conf": str(settings["inference_conf"]), "route": "local"},
-                timeout=timeout + 1,
-            )
-            response.raise_for_status()
-            payload = response.json()
+        response = httpx.post(
+            url + "/detect",
+            files={"frame": ("frame.jpg", frame, "image/jpeg")},
+            data={"conf": str(settings["inference_conf"])},
+            timeout=timeout,
+        )
+        response.raise_for_status()
+        payload = response.json()
+    except httpx.TimeoutException as exc:
+        raise HTTPException(503, "Inference worker timed out") from exc
     except httpx.TransportError as exc:
-        if settings["inference_mode"] == "remote" and settings["inference_fallback"]:
-            fell_back = True
-            try:
-                response = httpx.post(
-                    f"{pi_base(settings)}/api/detect",
-                    headers=pi_headers(settings),
-                    data={"conf": str(settings["inference_conf"]), "route": "local"},
-                    timeout=timeout + 1,
-                )
-                response.raise_for_status()
-                payload = response.json()
-            except Exception as inner:  # noqa: BLE001
-                raise HTTPException(503, "Inference worker not found") from inner
-        elif settings["inference_mode"] == "remote":
-            raise HTTPException(503, "Inference worker not found") from exc
-        else:
-            raise HTTPException(503, pi_unreachable(settings)) from exc
+        raise HTTPException(503, "Inference worker not found") from exc
     except Exception as exc:  # noqa: BLE001
-        if settings["inference_mode"] == "remote" and settings["inference_fallback"]:
-            fell_back = True
-            try:
-                response = httpx.post(
-                    f"{pi_base(settings)}/api/detect",
-                    headers=pi_headers(settings),
-                    data={"conf": str(settings["inference_conf"]), "route": "local"},
-                    timeout=timeout + 1,
-                )
-                response.raise_for_status()
-                payload = response.json()
-            except Exception as inner:  # noqa: BLE001
-                raise HTTPException(502, f"Remote inference failed and the Pi fallback failed ({inner})") from inner
-        else:
-            translated = _translate(exc, settings)
-            raise translated from exc
+        raise HTTPException(502, f"Inference worker did not score the frame ({exc})") from exc
     latency_ms = round((time.perf_counter() - started) * 1000, 1)
     found = payload.get("detections") or []
     _remember_detections(found)
     return {
         "ok": True,
-        "path": "local" if fell_back else settings["inference_mode"],
+        "path": "worker",
         "status": "ready" if payload.get("model_loaded", True) else "degraded",
         "device": payload.get("device"),
         "gpu_name": payload.get("gpu_name"),
         "model_loaded": payload.get("model_loaded", True),
-        "model_path": payload.get("model_path") or settings["inference_model"],
+        "model_path": payload.get("model_path") or "",
+        "model_name": payload.get("model_name"),
         "latency_ms": payload.get("latency_ms", latency_ms),
         "detections": found,
-        "fallback": bool(settings["inference_fallback"]),
-        "fell_back": fell_back,
         "error": payload.get("error"),
     }
 
