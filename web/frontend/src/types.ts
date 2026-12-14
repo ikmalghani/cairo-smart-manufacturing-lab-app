@@ -90,6 +90,23 @@ export type TelemetryPoint = {
   humidity: number;
 };
 
+export type Trial = {
+  index: number;
+  ts: string;
+  latency_ms: number;
+  error: string | null;
+  reason: string;
+  label: string | null;
+  sku_match: boolean;
+  barcode: string | null;
+  device: string | null;
+  model_name: string | null;
+  model_loaded: boolean | null;
+  frame_bytes: number;
+  detections: { label: string | null; conf: number | null; bbox: number[] | null }[];
+  response?: { message?: string; barcode?: string | null; result?: number };
+};
+
 export type TrainStatus = {
   status: string;
   progress: number;

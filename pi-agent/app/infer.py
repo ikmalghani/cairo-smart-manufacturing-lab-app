@@ -65,5 +65,8 @@ def detect(jpeg: bytes, conf: float, config: dict) -> dict:
         }
     payload.setdefault("detections", [])
     payload.setdefault("latency_ms", elapsed())
-    payload.pop("error", None)
+    payload.setdefault("device", None)
+    payload.setdefault("model_loaded", None)
+    payload.setdefault("model_name", None)
+    payload.setdefault("model_path", "")
     return payload

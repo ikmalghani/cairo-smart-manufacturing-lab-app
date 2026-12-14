@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import threading
 from collections import deque
 from datetime import datetime, timezone
@@ -34,6 +35,33 @@ def iso_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+log = logging.getLogger("utm.responder")
+
+
+def _slim_detections(detections: list) -> list[dict]:
+    slim = []
+    for item in detections:
+        if not isinstance(item, dict):
+            continue
+        slim.append({"label": item.get("label"), "conf": item.get("conf"), "bbox": item.get("bbox")})
+    return slim
+
+
+def trial_reason(frame_bytes: int, scored: dict, label: str | None, sku_match: bool) -> str:
+    if frame_bytes == 0:
+        return "camera frame empty"
+    error = scored.get("error")
+    if error:
+        return f"worker error: {error}"
+    if scored.get("model_loaded") is False:
+        return "model not loaded"
+    if not (scored.get("detections") or []):
+        return "no detection above conf"
+    if not sku_match:
+        return f"label {label} has no SKU in Pi list"
+    return "identified"
+
+
 class Responder:
     def __init__(self, grabber, stacklight) -> None:
         self.grabber = grabber
@@ -41,6 +69,7 @@ class Responder:
         self.config = dict(DEFAULTS)
         self.connected = False
         self.trials = deque(maxlen=50)
+        self.frames = deque(maxlen=20)
         self._lock = threading.Lock()
         self._client = None
 
@@ -65,7 +94,23 @@ class Responder:
                 return row.get("barcode")
         return None
 
-    def remember(self, request: dict, response: dict, latency_ms: float, error: str | None = None) -> None:
+    def remember(
+        self,
+        request: dict,
+        response: dict,
+        latency_ms: float,
+        error: str | None = None,
+        *,
+        detections: list | None = None,
+        label: str | None = None,
+        sku_match: bool = False,
+        barcode: str | None = None,
+        device: str | None = None,
+        model_name: str | None = None,
+        model_loaded: bool | None = None,
+        frame: bytes | None = None,
+        reason: str = "no detection above conf",
+    ) -> None:
         self.trials.appendleft(
             {
                 "ts": iso_now(),
@@ -73,8 +118,40 @@ class Responder:
                 "response": response,
                 "latency_ms": latency_ms,
                 "error": error,
+                "detections": _slim_detections(detections or []),
+                "label": label,
+                "sku_match": sku_match,
+                "barcode": barcode,
+                "device": device,
+                "model_name": model_name,
+                "model_loaded": model_loaded,
+                "frame_bytes": len(frame or b""),
+                "reason": reason,
             }
         )
+        self.frames.appendleft(frame or b"")
+
+    def merge_master_barcodes(self, payload: dict) -> int:
+        """Update barcodes for SKUs already on the Pi. Do not add or remove rows."""
+        incoming = payload.get("barcodes") or []
+        updated = 0
+        with self._lock:
+            rows = list(self.config.get("barcodes") or [])
+            by_sku = {row.get("sku"): row for row in rows if isinstance(row, dict) and row.get("sku")}
+            for item in incoming:
+                if not isinstance(item, dict):
+                    continue
+                sku = item.get("sku")
+                if sku not in by_sku or item.get("barcode") is None:
+                    continue
+                by_sku[sku]["barcode"] = item.get("barcode")
+                updated += 1
+            self.config["barcodes"] = rows
+        log.info(
+            "Master barcode message updated %s existing row(s); unknown SKUs were left out and no rows were removed",
+            updated,
+        )
+        return updated
 
     def publish_master(self, payload: dict) -> bool:
         client = self._client
@@ -174,8 +251,7 @@ class Responder:
             control = self.config["topic_control"]
             identify = self.config["topic_identify"]
         if topic == master:
-            with self._lock:
-                self.config["barcodes"] = payload.get("barcodes") or []
+            self.merge_master_barcodes(payload if isinstance(payload, dict) else {})
             return
         if topic == control:
             mode = payload.get("mode")
@@ -205,12 +281,15 @@ class Responder:
         if delay:
             time.sleep(delay)
         frame, _bbox = self.grabber.latest()
+        frame_bytes = len(frame or b"")
         started = time.perf_counter()
         scored = detect(frame, conf, config)
-        detections = scored.get("detections") or []
+        detections = _slim_detections(scored.get("detections") or [])
         label = detections[0]["label"] if detections else None
         barcode = self.barcode_for(label) if label else None
-        error = scored.get("error")
+        sku_match = barcode is not None
+        error = scored.get("error") if isinstance(scored.get("error"), str) else None
+        reason = trial_reason(frame_bytes, scored, label if isinstance(label, str) else None, sku_match)
         ack = {
             "id": request.get("id"),
             "result": 1 if barcode else 0,
@@ -222,12 +301,33 @@ class Responder:
         client = self._client
         if client is not None and self.connected:
             client.publish(topic, json.dumps(ack), qos=1)
-        self.remember(request, ack, latency_ms, error if isinstance(error, str) else None)
+        self.remember(
+            request,
+            ack,
+            latency_ms,
+            error,
+            detections=detections,
+            label=label if isinstance(label, str) else None,
+            sku_match=sku_match,
+            barcode=barcode,
+            device=scored.get("device"),
+            model_name=scored.get("model_name"),
+            model_loaded=scored.get("model_loaded") if isinstance(scored.get("model_loaded"), bool) else None,
+            frame=frame if frame else b"",
+            reason=reason,
+        )
         return {
             "ack": ack,
             "detection": detections[0] if detections else None,
+            "detections": detections,
+            "label": label,
+            "sku_match": sku_match,
             "latency_ms": latency_ms,
             "device": scored.get("device"),
+            "model_name": scored.get("model_name"),
+            "model_loaded": scored.get("model_loaded"),
+            "frame_bytes": frame_bytes,
+            "reason": reason,
             "error": error,
             "topic": topic,
         }

@@ -284,7 +284,19 @@ def responder_status(authorization: str | None = Header(default=None)) -> dict:
 @app.get("/api/responder/trials")
 def trials(limit: int = 20, authorization: str | None = Header(default=None)) -> dict:
     _auth(authorization)
-    return {"trials": list(responder.trials)[:limit]}
+    rows = []
+    for index, trial in enumerate(list(responder.trials)[:limit]):
+        rows.append({**trial, "index": index})
+    return {"trials": rows}
+
+
+@app.get("/api/responder/trials/{index}/frame")
+def trial_frame(index: int, authorization: str | None = Header(default=None)) -> Response:
+    _auth(authorization)
+    frames = list(responder.frames)
+    if index < 0 or index >= len(frames) or not frames[index]:
+        raise HTTPException(404, "Trial frame was not found")
+    return Response(content=frames[index], media_type="image/jpeg", headers={"Cache-Control": "no-store"})
 
 
 @app.get("/api/config")

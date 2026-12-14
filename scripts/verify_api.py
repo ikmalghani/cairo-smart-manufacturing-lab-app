@@ -299,7 +299,96 @@ def verify_pi() -> None:
             noread["ack"]["result"] == 0 and noread["ack"]["barcode"] is None and noread["ack"]["message"] == "no read" and noread["error"],
         )
         recorded = client.get("/api/responder/trials").json()["trials"]
-        check("trial records error", recorded and recorded[0]["error"] and recorded[0]["response"]["message"] == "no read")
+        check(
+            "trial records error",
+            recorded
+            and recorded[0]["error"]
+            and recorded[0]["response"]["message"] == "no read"
+            and recorded[0]["reason"] == "camera frame empty"
+            and recorded[0]["frame_bytes"] == 0
+            and recorded[0]["detections"] == [],
+        )
+
+        import app.responder as responder_mod
+
+        responder.update_config(
+            {
+                "identify_delay": 0,
+                "inference_timeout_ms": 300,
+                "inference_url": "http://127.0.0.1:1",
+                "barcodes": [{"sku": "cookie_top", "barcode": "9551003000018", "uom": "EA"}],
+            }
+        )
+        before = list(responder.config["barcodes"])
+        master_topic = responder.config["topic_master"]
+
+        class MasterMessage:
+            def __init__(self, body: dict) -> None:
+                self.topic = master_topic
+                self.payload = json.dumps(body).encode()
+
+        responder._on_message(
+            None,
+            None,
+            MasterMessage(
+                {
+                    "syncType": "full",
+                    "barcodes": [
+                        {"sku": "140140", "barcode": "999"},
+                        {"sku": "cookie_top", "barcode": "9551003999000"},
+                    ],
+                }
+            ),
+        )
+        rows = responder.config["barcodes"]
+        check(
+            "master merge keeps rows",
+            len(rows) == 1 and rows[0]["sku"] == "cookie_top" and rows[0]["barcode"] == "9551003999000" and rows[0]["uom"] == "EA",
+            str(rows),
+        )
+        check("master did not add wms sku", all(row["sku"] != "140140" for row in rows) and len(before) == 1)
+
+        jpeg = b"\xff\xd8\xff\xd9"
+        responder.grabber.latest = lambda: (jpeg, None)  # type: ignore[method-assign]
+
+        def scored(_jpeg, _conf, _config):
+            return {
+                "detections": [{"label": "cookie_top", "conf": 0.749, "bbox": [0.1, 0.2, 0.4, 0.6]}],
+                "device": "CUDA: test",
+                "model_name": "detector",
+                "model_loaded": True,
+            }
+
+        responder_mod.detect = scored
+        matched = responder.handle_noread({"id": "noread-2", "result": 0, "barcode": None})
+        check(
+            "identified trial",
+            matched["reason"] == "identified"
+            and matched["sku_match"] is True
+            and matched["ack"]["barcode"] == "9551003999000"
+            and matched["model_loaded"] is True
+            and matched["model_name"] == "detector",
+        )
+        responder_mod.detect = lambda _jpeg, _conf, _config: {
+            "detections": [{"label": "cookie_top", "conf": 0.749, "bbox": [0.1, 0.2, 0.4, 0.6]}],
+            "device": "CUDA: test",
+            "model_name": "detector",
+            "model_loaded": True,
+        }
+        responder.update_config({"barcodes": [{"sku": "other", "barcode": "1", "uom": "EA"}], "identify_delay": 0})
+        missed_label = responder.handle_noread({"id": "noread-3", "result": 0, "barcode": None})
+        check(
+            "label without sku",
+            missed_label["reason"] == "label cookie_top has no SKU in Pi list"
+            and missed_label["ack"]["message"] == "no read"
+            and missed_label["detections"][0]["conf"] == 0.749,
+        )
+        listed = client.get("/api/responder/trials").json()["trials"]
+        check("trial index", listed[0]["index"] == 0 and listed[0]["reason"] == missed_label["reason"])
+        frame = client.get("/api/responder/trials/0/frame")
+        check("trial frame", frame.status_code == 200 and frame.content == jpeg)
+        missing_frame = client.get("/api/responder/trials/50/frame")
+        check("missing trial frame", missing_frame.status_code == 404)
 
 
 def _wait_job(client, job_id: str) -> dict:

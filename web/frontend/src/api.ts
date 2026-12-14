@@ -9,6 +9,7 @@ import type {
   Status,
   TelemetryPoint,
   TrainStatus,
+  Trial,
   WorkerModel,
 } from "./types";
 
@@ -55,6 +56,7 @@ export const lampsOff = () => request<Status["stacklight"]>("/api/stacklight/off
 export const getTelemetry = () =>
   request<{ current: TelemetryPoint | null; history: TelemetryPoint[]; error: string | null }>("/api/telemetry");
 export const getDetections = () => request<{ detections: Detection[]; error?: string | null }>("/api/detections");
+export const getTrials = (limit = 20) => request<{ trials: Trial[] }>(`/api/responder/trials?limit=${limit}`);
 export const listSkus = (q?: string) => request<{ skus: Sku[] }>(`/api/skus${q ? `?q=${encodeURIComponent(q)}` : ""}`);
 export const createSku = (body: { sku: string; name: string; barcode: string; uom: string }) =>
   request<Sku>("/api/skus", { method: "POST", body: JSON.stringify(body) });
