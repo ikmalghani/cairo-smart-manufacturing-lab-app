@@ -1,10 +1,9 @@
-import { Image } from "lucide-react";
 import { useEffect, useState } from "react";
 import { useOutletContext } from "react-router-dom";
-import { getSettings, getTrials, pushConfig, saveSettings, testBroker, testPi } from "../api";
+import { getSettings, pushConfig, saveSettings, testBroker, testPi } from "../api";
 import type { OutletContext } from "../components/Shell";
 import { Button, Field, Notice, TextInput } from "../components/ui";
-import type { BrokerTest, PiTest, Settings, Trial } from "../types";
+import type { BrokerTest, PiTest, Settings } from "../types";
 
 type Form = {
   pi_host: string;
@@ -54,39 +53,12 @@ export function ConnectPage() {
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const [trials, setTrials] = useState<Trial[]>([]);
-  const [trialError, setTrialError] = useState<string | null>(null);
 
   useEffect(() => {
     getSettings()
       .then((settings) => setForm(fromSettings(settings)))
       .catch((err: unknown) => setError(err instanceof Error ? err.message : "Could not load connection settings"));
   }, []);
-
-  useEffect(() => {
-    if (!status?.pi_online) {
-      setTrials([]);
-      return;
-    }
-    let stop = false;
-    async function tick() {
-      try {
-        const data = await getTrials();
-        if (!stop) {
-          setTrials(data.trials);
-          setTrialError(null);
-        }
-      } catch (err) {
-        if (!stop) setTrialError(err instanceof Error ? err.message : "Trials were not found");
-      }
-    }
-    tick();
-    const id = window.setInterval(tick, 3000);
-    return () => {
-      stop = true;
-      window.clearInterval(id);
-    };
-  }, [status?.pi_online]);
 
   if (!form) {
     return <p className="text-secondary">{error ?? "Loading connection settings"}</p>;
@@ -332,64 +304,6 @@ export function ConnectPage() {
           {brokerResult ? <Notice tone={brokerResult.ok ? "ok" : "err"}>{brokerResult.detail}</Notice> : null}
         </section>
       </div>
-      <section className="panel overflow-auto">
-        <div className="flex items-baseline justify-between px-4 py-3">
-          <h2 className="font-medium">Responder trials</h2>
-          <span className="num text-[12px] text-muted">{trials.length}</span>
-        </div>
-        {status?.pi_error && !status.pi_online ? <div className="px-4 pb-3"><Notice tone="err">{status.pi_error}</Notice></div> : null}
-        {trialError ? <div className="px-4 pb-3"><Notice tone="err">{trialError}</Notice></div> : null}
-        <table className="w-full border-collapse text-left">
-          <thead className="text-secondary">
-            <tr className="border-b border-[rgba(237,237,237,0.08)]">
-              {["Time", "Reason", "Label", "Conf", "Match", "Barcode", "Latency", "Frame"].map((heading) => (
-                <th key={heading} className="px-4 py-3 font-medium">
-                  {heading}
-                </th>
-              ))}
-            </tr>
-          </thead>
-          <tbody>
-            {trials.length === 0 ? (
-              <tr>
-                <td colSpan={8} className="px-4 py-8 text-secondary">
-                  No responder trials yet
-                </td>
-              </tr>
-            ) : null}
-            {trials.map((trial) => {
-              const conf = trial.detections[0]?.conf;
-              const when = trial.ts.length >= 19 ? trial.ts.slice(11, 19) : trial.ts;
-              return (
-                <tr key={`${trial.index}-${trial.ts}`} className="border-b border-[rgba(237,237,237,0.08)]">
-                  <td className="num px-4 py-3 text-secondary">{when}</td>
-                  <td className="px-4 py-3">{trial.reason}</td>
-                  <td className="num px-4 py-3">{trial.label ?? "—"}</td>
-                  <td className="num px-4 py-3">{conf === undefined || conf === null ? "—" : conf.toFixed(3)}</td>
-                  <td className="px-4 py-3">{trial.sku_match ? "Yes" : "No"}</td>
-                  <td className="num px-4 py-3">{trial.barcode ?? "—"}</td>
-                  <td className="num px-4 py-3">{trial.latency_ms.toFixed(0)} ms</td>
-                  <td className="px-4 py-3">
-                    {trial.frame_bytes > 0 ? (
-                      <a
-                        className="inline-flex items-center gap-1 text-secondary hover:text-ink"
-                        href={`/api/responder/trials/${trial.index}/frame`}
-                        target="_blank"
-                        rel="noreferrer"
-                      >
-                        <Image size={16} strokeWidth={1.5} />
-                        <span className="num">{trial.frame_bytes}</span>
-                      </a>
-                    ) : (
-                      <span className="num text-muted">0</span>
-                    )}
-                  </td>
-                </tr>
-              );
-            })}
-          </tbody>
-        </table>
-      </section>
       <div className="flex flex-wrap items-center gap-4">
         <Button type="button" tone="quiet" onClick={onSave} disabled={busy}>
           Save connection

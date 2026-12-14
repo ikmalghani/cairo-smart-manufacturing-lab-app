@@ -121,11 +121,7 @@ In responder mode the agent subscribes to:
 - `WMS/asm/master/barcode`
 - `WMS/vision/identify/control`
 
-A NOREAD is `{id, result: 0, barcode: null}` on `ASM/wms/barcode/identify`. The agent waits `identify_delay` (default 2.0 s), takes the latest frame from the shared grabber, and `POST`s it to `<worker>/detect`. The call is capped so the ack is published inside the WMS 5 second window. The first detection label must equal a SKU already in the Pi list. The ack on `ASM/wms/barcode/identify/ack` is `{id, result, barcode, message, timestamp}` with `result: 1` only when a barcode was found. Otherwise `message` is `no read` and `barcode` is null.
-
-Each trial keeps the detections (`label`, `conf`, `bbox`), the chosen label, whether that label matched a SKU, the barcode, the worker `device`, `model_name`, and `model_loaded`, the frame size in bytes, and a `reason`: `camera frame empty`, `worker error: …`, `model not loaded`, `no detection above conf`, `label <name> has no SKU in Pi list`, or `identified`. The JPEG used for each of the latest 20 trials stays in memory. `GET /api/responder/trials/{index}/frame` returns it. The Connect page lists the same rows and links the frame.
-
-`WMS/asm/master/barcode` does not replace the Pi SKU list. WMS codes such as `140140` are not model labels. A full or incremental master message only updates the barcode of a SKU that is already in the Pi list. It does not add rows, remove rows, or rewrite the config file, so a console push is not dropped. The log line counts how many existing rows were updated.
+A NOREAD is `{id, result: 0, barcode: null}` on `ASM/wms/barcode/identify`. The agent waits `identify_delay` (default 2.0 s), takes the latest frame from the shared grabber, and `POST`s it to `<worker>/detect`. The call is capped so the ack is published inside the WMS 5 second window. The first detection label must match a SKU. The ack on `ASM/wms/barcode/identify/ack` is `{id, result, barcode, message, timestamp}` with `result: 1` only when a barcode was found. Otherwise `message` is `no read` and `barcode` is null. The trial stores the worker error when the call failed.
 
 `WMS/vision/identify/control` accepts `{"mode":"responder"}`, `{"mode":"ui"}`, `{"command":"arm"}`, or `{"command":"disarm"}`.
 
@@ -226,7 +222,7 @@ For UI work, run `npm run dev` in `web/frontend`. Vite proxies `/api` to port `8
 
 **NOREAD never arrives.** Confirm responder mode is armed, the broker test on Connect succeeded, the Pi MQTT line says connected, and ASM **3rd Party Camera Setup** is on.
 
-**Trials.** On the Pi, `curl -s http://127.0.0.1:8090/api/responder/trials`. Read `reason`, `detections`, `label`, `sku_match`, and `model_loaded` before assuming the worker returned nothing. The frame for row `0` is `curl -s -o noread.jpg http://127.0.0.1:8090/api/responder/trials/0/frame`. The Connect page shows the same table.
+**Trials.** On the Pi, `curl -s http://127.0.0.1:8090/api/responder/trials`. Each item has the request, the ack, `latency_ms`, and `error` when the worker did not score the frame.
 
 **Camera busy.** Stop `vision-identify` before starting the agent. `/api/capabilities` then reports whether `/dev/video0` is held.
 

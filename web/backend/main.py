@@ -1191,21 +1191,6 @@ def trials(limit: int = 20) -> dict:
     return response.json()
 
 
-@app.get("/api/responder/trials/{index}/frame")
-def trial_frame(index: int) -> Response:
-    settings = db.get_settings()
-    try:
-        response = httpx.get(
-            f"{pi_base(settings)}/api/responder/trials/{index}/frame",
-            headers=pi_headers(settings),
-            timeout=5,
-        )
-        response.raise_for_status()
-    except Exception as exc:  # noqa: BLE001
-        raise _translate(exc, settings) from exc
-    return Response(content=response.content, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
-
-
 @app.get("/api/inference")
 def get_inference() -> dict:
     settings = db.get_settings()
