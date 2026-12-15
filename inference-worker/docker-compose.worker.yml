@@ -1,12 +1,13 @@
-# Remote object-detection worker. Default build is CPU.
+# Remote object-detection worker.
 #
-#   docker compose -f docker-compose.worker.yml up -d --build
+# GPU workstation: the build uses CUDA 12.8 torch by default (needed for RTX 50 series,
+# sm_120). Add the GPU override file:
 #
-# GPU workstation (example: CUDA 12.4). Build the image with the CUDA torch
-# index, then add the GPU override file:
-#
-#   docker compose -f docker-compose.worker.yml build --build-arg TORCH_INDEX=https://download.pytorch.org/whl/cu124
+#   docker compose -f docker-compose.worker.yml build
 #   docker compose -f docker-compose.worker.yml -f docker-compose.gpu.yml up -d
+#
+# CPU only: TORCH_INDEX=https://download.pytorch.org/whl/cpu docker compose -f docker-compose.worker.yml up -d --build
+# From the repository root, ./update.sh does all of this.
 #
 # Weights live in the worker-data volume under /data/models/<name>.pt.
 # catalog.json records origin trained or imported. A hand-copied detector.pt
@@ -15,7 +16,10 @@
 
 services:
   inference-worker:
-    build: .
+    build:
+      context: .
+      args:
+        TORCH_INDEX: ${TORCH_INDEX-https://download.pytorch.org/whl/cu128}
     ports:
       - "8095:8095"
     volumes:
@@ -23,6 +27,8 @@ services:
     environment:
       DATA_DIR: /data
       MODEL_PATH: /data/models/detector.pt
+      # A training run with no output for this many seconds is killed and marked failed. 0 turns it off.
+      TRAIN_STALL_SECONDS: "${TRAIN_STALL_SECONDS:-300}"
     # PyTorch data loaders share tensors through /dev/shm; Docker's 64 MB default is too small for training.
     shm_size: "2gb"
     restart: unless-stopped

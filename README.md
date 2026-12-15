@@ -204,22 +204,28 @@ cd pi-agent
 docker compose -f docker-compose.pi.yml up -d --build
 ```
 
-Worker, CPU:
+Update everything on the GPU workstation with one command. It pulls, rebuilds the console and the worker, restarts both and checks the worker:
 
 ```bash
-cd inference-worker
-docker compose -f docker-compose.worker.yml up -d --build
+./update.sh
 ```
 
-Worker, GPU (NVIDIA container toolkit installed). The CUDA wheel replaces the CPU torch package. Example index is CUDA 12.4:
+`./update.sh --cpu` builds the CPU worker, `--console` or `--worker` updates only one, and `--force` rebuilds while a training run is in progress (which stops that run).
+
+The worker image installs torch from `TORCH_INDEX`, which defaults to the CUDA 12.8 wheels (`https://download.pytorch.org/whl/cu128`). Blackwell GPUs such as the RTX 5090 (sm_120) need CUDA 12.8 wheels, which start with PyTorch 2.7. The CUDA 12.4 index stops at PyTorch 2.6.0, which has no sm_120 kernels. CUDA 12.8 wheels need NVIDIA driver 570 or newer on the host. The image also bakes in `yolov8n.pt`, `yolo11n.pt` and the Arial font, so training never downloads anything.
+
+By hand, the worker on its own:
 
 ```bash
 cd inference-worker
-docker compose -f docker-compose.worker.yml build --build-arg TORCH_INDEX=https://download.pytorch.org/whl/cu124
+docker compose -f docker-compose.worker.yml build   # CUDA 12.8 torch by default
 docker compose -f docker-compose.worker.yml -f docker-compose.gpu.yml up -d
+# CPU only: TORCH_INDEX=https://download.pytorch.org/whl/cpu docker compose -f docker-compose.worker.yml up -d --build
 ```
 
-Redeploy the same commands after pulling. The Pi and worker volumes keep SQLite, config, and weights. A hand-copied `detector.pt` stays imported.
+A training run that prints nothing for `TRAIN_STALL_SECONDS` (default 300) is killed and marked failed. Training output is shown live in Capture & train, and a run can be cancelled there. `GET /health` on the worker also reports the torch build and whether it has kernels for the GPU.
+
+Redeploy with `./update.sh` after pulling. The Pi and worker volumes keep SQLite, config, and weights. A hand-copied `detector.pt` stays imported.
 
 ### Develop the console without Docker
 

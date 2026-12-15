@@ -7,20 +7,28 @@ RUN apt-get update \
 WORKDIR /app
 COPY requirements.txt .
 
-# CPU image installs Ultralytics and the default CPU torch wheel.
-# GPU image: pass a CUDA wheel index so torch is installed first.
-#   docker compose build --build-arg TORCH_INDEX=https://download.pytorch.org/whl/cu124
-ARG TORCH_INDEX=
+# torch comes first, from TORCH_INDEX, so that installing Ultralytics afterwards keeps it. Installing torch after
+# Ultralytics would do nothing, because pip treats the PyPI build that Ultralytics pulled in as already satisfying it.
+#
+# The default is CUDA 12.8. Blackwell GPUs (RTX 50 series, sm_120) need CUDA 12.8 wheels, which start with PyTorch 2.7;
+# the CUDA 12.4 index ends at 2.6.0 and has no sm_120 kernels.
+# CPU only:  --build-arg TORCH_INDEX=https://download.pytorch.org/whl/cpu
+# Plain PyPI torch: --build-arg TORCH_INDEX=
+ARG TORCH_INDEX=https://download.pytorch.org/whl/cu128
 RUN pip install --no-cache-dir -r requirements.txt \
-    && pip install --no-cache-dir ultralytics==8.3.49 \
-    && if [ -n "$TORCH_INDEX" ]; then pip install --no-cache-dir torch torchvision --index-url "$TORCH_INDEX"; fi
+    && if [ -n "$TORCH_INDEX" ]; then pip install --no-cache-dir torch torchvision --index-url "$TORCH_INDEX"; \
+       else pip install --no-cache-dir torch torchvision; fi \
+    && pip install --no-cache-dir ultralytics==8.3.49
 
-# Base weights for from-scratch training, so training does not download them at run time.
-RUN mkdir -p /opt/weights \
-    && python -c "import urllib.request; urllib.request.urlretrieve('https://github.com/ultralytics/assets/releases/download/v8.3.0/yolov8n.pt', '/opt/weights/yolov8n.pt')"
+# Weights and the font that Ultralytics would otherwise download during a run.
+COPY fetch_assets.py /tmp/fetch_assets.py
+RUN python /tmp/fetch_assets.py && rm /tmp/fetch_assets.py
 
 COPY app /app/app
 ENV DATA_DIR=/data \
-    MODEL_PATH=/data/models/detector.pt
+    MODEL_PATH=/data/models/detector.pt \
+    WEIGHTS_DIR=/opt/weights \
+    YOLO_CONFIG_DIR=/opt/yolo \
+    TRAIN_STALL_SECONDS=300
 EXPOSE 8095
 CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8095"]

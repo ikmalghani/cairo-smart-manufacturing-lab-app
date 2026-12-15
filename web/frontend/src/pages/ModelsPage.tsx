@@ -70,9 +70,10 @@ export function ModelsPage() {
 
   useEffect(() => {
     refresh().catch(() => undefined);
+    // The list is loaded on open and after each action. This slow refresh only catches a model that finished training.
     const id = window.setInterval(() => {
-      refresh().catch(() => undefined);
-    }, 5000);
+      if (!document.hidden) refresh().catch(() => undefined);
+    }, 15000);
     return () => window.clearInterval(id);
   }, []);
 

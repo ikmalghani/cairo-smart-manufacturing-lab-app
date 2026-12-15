@@ -90,6 +90,8 @@ export const captureFrame = (sku_id: number) =>
   request<Sample>("/api/capture", { method: "POST", body: JSON.stringify({ sku_id }) });
 export const saveBBox = (id: number, bbox: number[]) =>
   request<Sample>(`/api/samples/${id}`, { method: "PUT", body: JSON.stringify({ bbox }) });
+export const clearBBox = (id: number) => request<Sample>(`/api/samples/${id}/bbox`, { method: "DELETE" });
+export const cancelTrain = () => request<TrainStatus>("/api/train/cancel", { method: "POST" });
 export const deleteSample = (id: number) => request<{ ok: boolean }>(`/api/samples/${id}`, { method: "DELETE" });
 export const trainPlan = (mode: "finetune" | "scratch", model_name = "") =>
   request<TrainPlan>(`/api/train/plan?mode=${mode}&model_name=${encodeURIComponent(model_name)}`);

@@ -172,6 +172,9 @@ export type TrainStatus = {
   epochs?: number | null;
   elapsed_s?: number | null;
   worker_reachable?: boolean;
+  idle_s?: number | null;
+  stall_after_s?: number | null;
+  error?: string | null;
 };
 
 export type TrainPlan = {

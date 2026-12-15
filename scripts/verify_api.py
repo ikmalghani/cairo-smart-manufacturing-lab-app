@@ -740,8 +740,8 @@ def verify_pi() -> None:
         check("trial records error", recorded and recorded[0]["error"] and recorded[0]["response"]["message"] == "no read")
 
 
-def _wait_job(client, job_id: str) -> dict:
-    deadline = time.time() + 6
+def _wait_job(client, job_id: str, seconds: float = 20) -> dict:
+    deadline = time.time() + seconds
     state: dict = {}
     while time.time() < deadline:
         state = client.get("/train/status", params={"job_id": job_id}).json()
@@ -869,37 +869,101 @@ def verify_worker() -> None:
 
 
 def verify_backups(client, data: Path, dataset: bytes, detector: Path, original: bytes) -> None:
-    """Fine-tune, overwrite and backup rules. Only the YOLO class is replaced, by a stand-in that writes a file."""
-    import types
+    """Training runs in a child process. A stand-in ultralytics package on PYTHONPATH replaces only the YOLO class."""
+    import logging
 
+    import app.main as worker
+    from app.trainer import LogTail
+
+    fake = Path(tempfile.mkdtemp(prefix="utm-fake-"))
+    (fake / "ultralytics").mkdir()
+    (fake / "ultralytics" / "__init__.py").write_text(
+        """
+import json, os, time
+from pathlib import Path
+from types import SimpleNamespace
+
+
+class _Settings:
+    def update(self, *_args, **_kwargs):
+        return None
+
+
+settings = _Settings()
+
+
+def _log(entry):
+    with open(os.environ["FAKE_LOG"], "a") as handle:
+        handle.write(json.dumps(entry) + "\\n")
+
+
+class YOLO:
+    def __init__(self, path):
+        self.callbacks = []
+        self.names = {0: "UTM-MAIL-300"}
+        item = Path(path)
+        _log({"init": path, "content": item.read_bytes().decode("latin1") if item.is_file() else None})
+
+    def add_callback(self, event, callback):
+        self.callbacks.append(callback)
+
+    def train(self, project, name, epochs, **kwargs):
+        mode = os.environ.get("FAKE_MODE", "ok")
+        _log({"train": kwargs, "epochs": epochs})
+        print("Starting training for %d epochs" % epochs, flush=True)
+        if mode == "fail":
+            raise RuntimeError("stand-in training failure")
+        if mode == "hang":
+            time.sleep(600)
+        for index in range(epochs):
+            print("\\r  epoch %d/%d 50%%" % (index + 1, epochs), end="", flush=True)
+            print("\\r  epoch %d/%d 100%%" % (index + 1, epochs), flush=True)
+            for callback in self.callbacks:
+                callback(SimpleNamespace(epoch=index, epochs=epochs))
+        weights = Path(project) / name / "weights"
+        weights.mkdir(parents=True, exist_ok=True)
+        (weights / "best.pt").write_bytes(b"fine-tuned-weights")
+"""
+    )
+    fake_log = fake / "calls.jsonl"
+    os.environ["PYTHONPATH"] = str(fake)
+    os.environ["FAKE_LOG"] = str(fake_log)
     models_dir = data / "models"
-    calls: list[dict] = []
-    behaviour = {"fail": False}
 
-    class StandIn:
-        def __init__(self, path: str) -> None:
-            self.path = path
-            self.names = {0: "UTM-MAIL-300"}
-            calls.append({"path": path, "bytes": Path(path).read_bytes() if Path(path).is_file() else None})
+    def calls() -> list[dict]:
+        if not fake_log.is_file():
+            return []
+        return [json.loads(line) for line in fake_log.read_text().splitlines() if line.strip()]
 
-        def add_callback(self, *_args) -> None:
-            return None
+    def start(**fields):
+        return client.post("/train", files={"dataset": ("d.zip", dataset, "application/zip")}, data=fields)
 
-        def train(self, project: str, name: str, **_kwargs) -> None:
-            if behaviour["fail"]:
-                raise RuntimeError("stand-in training failure")
-            weights = Path(project) / name / "weights"
-            weights.mkdir(parents=True, exist_ok=True)
-            (weights / "best.pt").write_bytes(b"fine-tuned-weights")
+    def backups() -> list[Path]:
+        return sorted(models_dir.glob("detector-bak-*.pt"))
 
-    sys.modules["ultralytics"] = types.SimpleNamespace(YOLO=StandIn)
+    # What the log keeps: carriage returns rewrite a line, markers are read and hidden, colour codes are removed.
+    seen: list[list[str]] = []
+    tail = LogTail(on_marker=seen.append)
+    tail.feed("one\n\x1b[32mtwo\x1b[0m\n  10%\r  50%\r100%\n@@UTM epoch 2 9\nlast")
+    check("log tail rewrites progress", tail.tail() == ["one", "two", "100%", "last"], str(tail.tail()))
+    check("log tail markers", seen == [["epoch", "2", "9"]], str(seen))
+
+    # Only the polled GET lines are dropped from the access log.
+    quiet = worker.QuietPolls()
+
+    def record(method: str, path: str, status: int) -> logging.LogRecord:
+        return logging.LogRecord("uvicorn.access", logging.INFO, "", 0, '%s - "%s %s HTTP/%s" %d', ("1.2.3.4:5", method, path, "1.1", status), None)
+
+    check(
+        "access log quiet for polls",
+        not quiet.filter(record("GET", "/models", 200)) and not quiet.filter(record("GET", "/train/status?job_id=a", 200)) and not quiet.filter(record("GET", "/health", 200)),
+    )
+    check(
+        "access log keeps the rest",
+        quiet.filter(record("POST", "/models/active", 200)) and quiet.filter(record("POST", "/train", 200)) and quiet.filter(record("GET", "/models", 500)),
+    )
+
     try:
-        def start(**fields):
-            return client.post("/train", files={"dataset": ("d.zip", dataset, "application/zip")}, data=fields)
-
-        def backups() -> list[Path]:
-            return sorted(models_dir.glob("detector-bak-*.pt"))
-
         client.post("/models/active", json={"name": "detector"})
         check("no backups yet", backups() == [])
 
@@ -907,21 +971,32 @@ def verify_backups(client, data: Path, dataset: bytes, detector: Path, original:
         check("default policy still protects imported", refused.status_code == 409, refused.text)
         check("bad base", start(model_name="x", base="sideways").status_code == 400)
 
-        # A failed run leaves detector.pt alone and makes no backup.
-        behaviour["fail"] = True
+        # A failed run keeps its traceback in the log, leaves detector.pt alone and makes no backup.
+        os.environ["FAKE_MODE"] = "fail"
         failed = start(model_name="detector", base="active", existing="backup")
         check("finetune queued", failed.status_code == 200 and failed.json()["base_model"] == "detector", failed.text)
         state = _wait_job(client, failed.json()["job_id"])
         check("failed run", state["status"] == "failed", str(state))
+        check("traceback in the job log", "Traceback" in state["log"] and "RuntimeError: stand-in training failure" in state["log"], state["log"])
+        check("error line reported", "stand-in training failure" in (state.get("error") or ""), str(state.get("error")))
         check("failed run leaves detector", detector.read_bytes() == original and backups() == [])
 
         # A successful fine-tune starts from detector.pt, replaces it, and keeps the old file as a backup.
-        behaviour["fail"] = False
-        calls.clear()
+        os.environ["FAKE_MODE"] = "ok"
+        fake_log.write_text("")
         ok = start(model_name="detector", base="active", existing="backup")
         state = _wait_job(client, ok.json()["job_id"])
         check("finetune done", state["status"] == "done", str(state))
-        check("finetune started from the active weights", any(c["bytes"] == original and c["path"] != "yolov8n.pt" for c in calls), str(calls))
+        started_from = [c for c in calls() if "init" in c]
+        check("finetune started from the active weights", any(c["content"] == original.decode("latin1") for c in started_from), str(started_from))
+        check("child output captured", "Starting training for 20 epochs" in state["log"], state["log"])
+        check("epoch progress", state["epoch"] == 20 and state["epochs"] == 20 and state["progress"] == 1, str(state))
+        trained_with = [c["train"] for c in calls() if "train" in c][0]
+        check(
+            "no hang causes",
+            trained_with["workers"] == 0 and trained_with["device"] == "cpu" and trained_with["amp"] is False and trained_with["plots"] is False,
+            str(trained_with),
+        )
         check("detector replaced", detector.read_bytes() == b"fine-tuned-weights")
         kept = backups()
         check("one backup kept", len(kept) == 1 and kept[0].read_bytes() == original and state["backup"] == kept[0].stem, str(kept))
@@ -941,12 +1016,13 @@ def verify_backups(client, data: Path, dataset: bytes, detector: Path, original:
         check("second backup", len(backups()) == 2 and kept[0].read_bytes() == original)
 
         # From scratch starts from yolov8n.pt, saves under the chosen name and becomes active.
-        calls.clear()
+        fake_log.write_text("")
         fresh = start(model_name="scratch-one", base="scratch", existing="backup")
         state = _wait_job(client, fresh.json()["job_id"])
-        check("scratch done", state["status"] == "done" and any(c["path"] == "yolov8n.pt" for c in calls), str(state))
+        check("scratch done", state["status"] == "done" and any(c.get("init") == "yolov8n.pt" for c in calls()), str(state))
         health = client.get("/health").json()
         check("scratch result active", health["model_name"] == "scratch-one")
+        check("health reports torch", "torch" in health and health["torch"]["installed"] in (True, False))
 
         # A name clash on a scratch run backs up the old file first.
         time.sleep(1.1)
@@ -960,6 +1036,38 @@ def verify_backups(client, data: Path, dataset: bytes, detector: Path, original:
         restored = client.post("/models/active", json={"name": kept[0].stem})
         check("backup can be set active", restored.status_code == 200 and restored.json()["active"] is True)
         check("backup still intact", kept[0].read_bytes() == original)
+        client.post("/models/active", json={"name": "detector"})
+
+        # Stall watchdog: a run that goes quiet is killed, marked failed, and the lock is freed.
+        os.environ["FAKE_MODE"] = "hang"
+        worker.STALL_SECONDS = 2
+        before = detector.read_bytes()
+        stalled = start(model_name="detector", base="active", existing="backup")
+        state = _wait_job(client, stalled.json()["job_id"], seconds=30)
+        check("stalled run fails", state["status"] == "failed" and state["error"] == "Training stalled: no progress for 2 s", str(state))
+        check("stall keeps the last output", "Starting training for 20 epochs" in state["log"] and state["log"].rstrip().endswith("2 s"), state["log"])
+        check("stall leaves detector", detector.read_bytes() == before)
+
+        # Cancel: the child is killed and the next run is accepted at once.
+        worker.STALL_SECONDS = 0
+        cancelling = start(model_name="detector", base="active", existing="backup")
+        job_id = cancelling.json()["job_id"]
+        deadline = time.time() + 20
+        while time.time() < deadline and "Starting training" not in client.get("/train/status", params={"job_id": job_id}).json()["log"]:
+            time.sleep(0.2)
+        running = client.get("/train/status", params={"job_id": job_id}).json()
+        check("running run reports idle time", running["status"] == "running" and running["idle_s"] is not None, str(running))
+        busy = start(model_name="other", base="scratch")
+        check("one run at a time", busy.status_code == 409 and "already in progress" in busy.json()["detail"], busy.text)
+        stopped = client.post("/train/cancel", json={"job_id": job_id})
+        check("cancel stops the run", stopped.status_code == 200 and stopped.json()["status"] == "cancelled", stopped.text)
+        check("cancel keeps detector", detector.read_bytes() == before)
+        nothing = client.post("/train/cancel", json={})
+        check("cancel with nothing running", nothing.status_code == 409, nothing.text)
+        os.environ["FAKE_MODE"] = "ok"
+        free = start(model_name="detector", base="active", existing="backup")
+        check("lock freed after cancel", free.status_code == 200, free.text)
+        _wait_job(client, free.json()["job_id"])
 
         # Fine-tuning needs an active model.
         (models_dir / "catalog.json").write_text(json.dumps({"active": "gone", "models": {}}))
@@ -970,7 +1078,8 @@ def verify_backups(client, data: Path, dataset: bytes, detector: Path, original:
         for path in models_dir.glob("*.hold"):
             path.rename(path.with_suffix(".pt"))
     finally:
-        sys.modules.pop("ultralytics", None)
+        os.environ.pop("PYTHONPATH", None)
+        os.environ.pop("FAKE_MODE", None)
 
 
 def verify_train_polling(client, web) -> None:
@@ -1044,6 +1153,50 @@ def verify_train_polling(client, web) -> None:
         check("legacy result applied", web.db.get_settings()["inference_model_name"] == "mal2")
         again = client.get("/api/train/status").json()
         check("legacy resumed once", again["status"] == "done", str(again))
+
+        # Cancel goes to the worker; its answer ends the run and puts each SKU's status back.
+        conn.execute(
+            "INSERT INTO skus (sku, name, barcode, uom, model_status, created_at, updated_at) VALUES ('CANCEL-1', 'Cancel one', '9551003000001', 'EA', 'training', ?, ?)",
+            (web.iso_now(), web.iso_now()),
+        )
+        conn.commit()
+        job = new_job(
+            "running",
+            "Starting training",
+            {"model_name": "z", "remote_id": "c1", "worker_url": "http://w", "prev_status": {"CANCEL-1": "ready"}},
+        )
+        sent: list = []
+
+        def fake_post(url, json=None, timeout=None):
+            sent.append((url, json))
+            return Reply(200, {"job_id": "c1", "status": "cancelled"})
+
+        real_post = web.httpx.post
+        web.httpx.post = fake_post
+        replies.append(Reply(200, {"job_id": "c1", "status": "cancelled", "log": "Starting training\nTraining cancelled"}))
+        try:
+            cancelled = client.post("/api/train/cancel")
+        finally:
+            web.httpx.post = real_post
+        check("cancel proxied", cancelled.status_code == 200 and sent == [("http://w/train/cancel", {"job_id": "c1"})], str(sent))
+        check("cancel recorded", cancelled.json()["status"] == "cancelled", cancelled.text)
+        restored = conn.execute("SELECT model_status FROM skus WHERE sku = 'CANCEL-1'").fetchone()["model_status"]
+        check("cancel restores SKU status", restored == "ready", restored)
+        idle = client.post("/api/train/cancel")
+        check("cancel with nothing running", idle.status_code == 409, idle.text)
+
+        # A frame can be captured unmarked, boxed later, and the box cleared again.
+        sku_row = conn.execute("SELECT id FROM skus WHERE sku = 'CANCEL-1'").fetchone()
+        cur = conn.execute(
+            "INSERT INTO samples (sku_id, image_path, bbox, created_at) VALUES (?, 'x.jpg', NULL, ?)", (sku_row["id"], web.iso_now())
+        )
+        conn.commit()
+        sample_id = cur.lastrowid
+        boxed = client.put(f"/api/samples/{sample_id}", json={"bbox": [0.1, 0.1, 0.5, 0.5]})
+        check("box saved on an unmarked frame", boxed.status_code == 200 and boxed.json()["bbox"] == [0.1, 0.1, 0.5, 0.5], boxed.text)
+        cleared = client.delete(f"/api/samples/{sample_id}/bbox")
+        check("box cleared", cleared.status_code == 200 and cleared.json()["bbox"] is None, cleared.text)
+        check("clear box on a missing frame", client.delete("/api/samples/999999/bbox").status_code == 404)
     finally:
         web.httpx.get = real_get
         web._ensure_poller = real_ensure

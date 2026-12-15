@@ -517,7 +517,7 @@ def _train_plan(mode: str, model_name: str, settings: dict) -> dict:
     }
 
 
-TRAIN_POLL_SECONDS = float(os.environ.get("TRAIN_POLL_SECONDS", "1"))
+TRAIN_POLL_SECONDS = float(os.environ.get("TRAIN_POLL_SECONDS", "2"))
 TRAIN_RETRY_SECONDS = float(os.environ.get("TRAIN_RETRY_SECONDS", "3"))
 LEGACY_TIMEOUT_LINE = "Training status timed out"
 _pollers: dict[int, threading.Thread] = {}
@@ -553,6 +553,17 @@ def _set_job(job_id: int, status: str, log: str, progress: float) -> None:
             "UPDATE train_jobs SET log = ?, progress = ?, status = ?, finished_at = ? WHERE id = ?",
             (log, progress, status, iso_now() if status in ("done", "failed") else None, job_id),
         )
+        conn.commit()
+
+
+def _restore_skus(job_id: int) -> None:
+    """After a cancelled run, put each SKU's model status back to what it was before training started."""
+    before = _read_note(job_id).get("prev_status") or {}
+    with db._lock:
+        conn = db.get_conn()
+        for sku, status in before.items():
+            conn.execute("UPDATE skus SET model_status = ?, updated_at = ? WHERE sku = ? AND model_status = 'training'", (status, iso_now(), sku))
+        conn.execute("UPDATE skus SET model_status = 'untrained', updated_at = ? WHERE model_status = 'training'", (iso_now(),))
         conn.commit()
 
 
@@ -595,7 +606,14 @@ def _poll_once(job_id: int) -> bool:
     if not remote_id and note.get("model_name") and body.get("model_name") not in (None, note.get("model_name")):
         _finish_failed(job_id, "The worker's latest training run is for a different model, so this run's result is unknown.")
         return True
-    extra = {"worker_reachable": True, "epoch": body.get("epoch"), "epochs": body.get("epochs")}
+    extra = {
+        "worker_reachable": True,
+        "epoch": body.get("epoch"),
+        "epochs": body.get("epochs"),
+        "idle_s": body.get("idle_s"),
+        "stall_after_s": body.get("stall_after_s"),
+        "error": body.get("error"),
+    }
     if not remote_id and body.get("job_id"):
         extra["remote_id"] = body.get("job_id")
     _train_note(job_id, extra)
@@ -606,6 +624,10 @@ def _poll_once(job_id: int) -> bool:
     if status == "failed":
         _set_job(job_id, "failed", body.get("log") or "Training failed on the worker", 1)
         _mark_skus("failed")
+        return True
+    if status == "cancelled":
+        _set_job(job_id, "cancelled", body.get("log") or "Training cancelled", 1)
+        _restore_skus(job_id)
         return True
     if body.get("log"):
         _set_job(job_id, "running", body["log"], float(body.get("progress") or 0))
@@ -1529,6 +1551,16 @@ def annotate(sample_id: int, body: BBoxIn) -> dict:
     return _sample_dict(row)
 
 
+@app.delete("/api/samples/{sample_id}/bbox")
+def clear_bbox(sample_id: int) -> dict:
+    conn = db.get_conn()
+    cur = conn.execute("UPDATE samples SET bbox = NULL WHERE id = ?", (sample_id,))
+    conn.commit()
+    if cur.rowcount == 0:
+        raise HTTPException(404, "Sample was not found")
+    return _sample_dict(conn.execute("SELECT * FROM samples WHERE id = ?", (sample_id,)).fetchone())
+
+
 @app.delete("/api/samples/{sample_id}")
 def delete_sample(sample_id: int) -> dict:
     conn = db.get_conn()
@@ -1615,14 +1647,19 @@ def train(mode: str = "scratch", model_name: str = "", sku_id: int | None = None
     target = plan["target"]
     classes = sorted({sample["sku"] for sample in samples})
     conn = db.get_conn()
+    prev = {
+        row["sku"]: row["model_status"]
+        for row in conn.execute("SELECT sku, model_status FROM skus WHERE sku IN ({})".format(",".join("?" * len(classes))), classes)
+    }
     conn.execute(
         "UPDATE skus SET model_status = 'training', updated_at = ? WHERE sku IN ({})".format(",".join("?" * len(classes))),
         (iso_now(), *classes),
     )
     note = {"mode": mode, "base": plan["active"] if mode == "finetune" else "yolov8n.pt", "model_name": target}
+    stored = note | {"prev_status": prev}
     cur = conn.execute(
         "INSERT INTO train_jobs (status, progress, log, message, started_at) VALUES ('running', 0, '', ?, ?)",
-        (json.dumps(note), iso_now()),
+        (json.dumps(stored), iso_now()),
     )
     job_id = int(cur.lastrowid)
     conn.commit()
@@ -1640,7 +1677,7 @@ def train_status() -> dict:
         return {"status": "idle", "progress": 0, "log": ""}
     out = dict(row)
     note = _read_note(int(row["id"]))
-    for key in ("mode", "base", "model_name", "backup", "epoch", "epochs"):
+    for key in ("mode", "base", "model_name", "backup", "epoch", "epochs", "idle_s", "stall_after_s", "error"):
         out[key] = note.get(key)
     out["worker_reachable"] = bool(note.get("worker_reachable", True)) if row["status"] == "running" else True
     try:
@@ -1650,6 +1687,35 @@ def train_status() -> dict:
     except (TypeError, ValueError):
         out["elapsed_s"] = None
     return out
+
+
+@app.post("/api/train/cancel")
+def train_cancel() -> dict:
+    """Ask the worker to stop the running training. The poller records the worker's answer."""
+    conn = db.get_conn()
+    row = conn.execute("SELECT * FROM train_jobs ORDER BY id DESC LIMIT 1").fetchone()
+    if row is None or row["status"] != "running":
+        raise HTTPException(409, "No training run is in progress")
+    job_id = int(row["id"])
+    note = _read_note(job_id)
+    base = note.get("worker_url") or _worker_base(db.get_settings())
+    try:
+        response = httpx.post(
+            base + "/train/cancel",
+            json={"job_id": note.get("remote_id")} if note.get("remote_id") else {},
+            timeout=20,
+        )
+    except httpx.HTTPError as exc:
+        raise HTTPException(503, "Inference worker not found") from exc
+    if response.status_code in (404, 409):
+        # The worker has no such run (for example after a restart), so there is nothing left to stop.
+        _set_job(job_id, "cancelled", (row["log"] or "") + "\nTraining cancelled", 1)
+        _restore_skus(job_id)
+    elif response.status_code >= 400:
+        raise HTTPException(response.status_code, _worker_detail(response))
+    else:
+        _poll_once(job_id)
+    return train_status()
 
 
 @app.get("/api/responder/trials")

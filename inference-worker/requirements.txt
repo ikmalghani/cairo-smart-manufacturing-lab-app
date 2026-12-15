@@ -2,3 +2,5 @@ fastapi==0.115.6
 uvicorn==0.34.0
 pillow==11.0.0
 python-multipart==0.0.20
+# Ultralytics 8.3.49 calls np.trapz, which NumPy 2.4 removed; training fails after the first epoch without this cap.
+numpy>=1.26,<2.4
