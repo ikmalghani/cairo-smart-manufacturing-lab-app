@@ -71,7 +71,15 @@ class Responder:
                     return row.get("barcode")
         return None
 
-    def remember(self, request: dict, response: dict, latency_ms: float, error: str | None = None) -> None:
+    def remember(
+        self,
+        request: dict,
+        response: dict,
+        latency_ms: float,
+        error: str | None = None,
+        detections: list | None = None,
+        frame_bytes: int = 0,
+    ) -> None:
         self.trials.appendleft(
             {
                 "ts": iso_now(),
@@ -79,6 +87,13 @@ class Responder:
                 "response": response,
                 "latency_ms": latency_ms,
                 "error": error,
+                # What the worker saw on the frame used for this answer.
+                "frame_bytes": frame_bytes,
+                "detections": [
+                    {"label": d.get("label"), "conf": d.get("conf", d.get("confidence"))}
+                    for d in (detections or [])
+                    if isinstance(d, dict)
+                ][:10],
             }
         )
 
@@ -214,8 +229,23 @@ class Responder:
         started = time.perf_counter()
         scored = detect(frame, conf, config)
         detections = scored.get("detections") or []
-        label = detections[0]["label"] if detections else None
-        barcode = self.barcode_for(label) if label else None
+
+        def score(item: dict) -> float:
+            try:
+                return float(item.get("conf", item.get("confidence", 0)) or 0)
+            except (TypeError, ValueError):
+                return 0.0
+
+        ranked = sorted((d for d in detections if isinstance(d, dict)), key=score, reverse=True)
+        barcode = None
+        best = None
+        for item in ranked:
+            found = self.barcode_for(item.get("label")) if item.get("label") else None
+            if found:
+                barcode, best = found, item
+                break
+        if best is None and ranked:
+            best = ranked[0]
         error = scored.get("error")
         ack = {
             "id": request.get("id"),
@@ -228,10 +258,17 @@ class Responder:
         client = self._client
         if client is not None and self.connected:
             client.publish(topic, json.dumps(ack), qos=1)
-        self.remember(request, ack, latency_ms, error if isinstance(error, str) else None)
+        self.remember(
+            request,
+            ack,
+            latency_ms,
+            error if isinstance(error, str) else None,
+            detections=ranked,
+            frame_bytes=len(frame or b""),
+        )
         return {
             "ack": ack,
-            "detection": detections[0] if detections else None,
+            "detection": best,
             "latency_ms": latency_ms,
             "device": scored.get("device"),
             "error": error,
