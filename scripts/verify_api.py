@@ -147,6 +147,8 @@ def verify_web() -> None:
         )
         web.FINETUNE_SAVE = "overwrite_backup"
 
+        verify_train_polling(client, web)
+
         saved = client.put(
             "/api/inference",
             json={"inference_url": "http://10.20.21.15:8095", "inference_conf": 0.4, "inference_timeout_ms": 2500},
@@ -971,6 +973,83 @@ def verify_backups(client, data: Path, dataset: bytes, detector: Path, original:
         sys.modules.pop("ultralytics", None)
 
 
+def verify_train_polling(client, web) -> None:
+    """The console follows a worker run with no time limit. httpx.get is replaced here, in the test only."""
+
+    class Reply:
+        def __init__(self, status_code: int, body: dict) -> None:
+            self.status_code = status_code
+            self._body = body
+
+        def json(self) -> dict:
+            return self._body
+
+    replies: list = []
+
+    def fake_get(url, params=None, timeout=None):
+        item = replies.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    real_get, real_ensure = web.httpx.get, web._ensure_poller
+    web.httpx.get = fake_get
+    web._ensure_poller = lambda _job_id: None
+    conn = web.db.get_conn()
+
+    def new_job(status: str, log: str, note: dict) -> int:
+        cur = conn.execute(
+            "INSERT INTO train_jobs (status, progress, log, message, started_at) VALUES (?, 0, ?, ?, ?)",
+            (status, log, json.dumps(note), web.iso_now()),
+        )
+        conn.commit()
+        return int(cur.lastrowid)
+
+    try:
+        job = new_job("running", "", {"model_name": "mal", "remote_id": "abc", "worker_url": "http://w", "mode": "scratch", "base": "yolov8n.pt"})
+        replies.append(web.httpx.ConnectError("down"))
+        check("poll survives unreachable worker", web._poll_once(job) is False)
+        state = client.get("/api/train/status").json()
+        check("status says unreachable", state["status"] == "running" and state["worker_reachable"] is False, str(state))
+        replies.append(Reply(200, {"job_id": "abc", "status": "running", "progress": 0.15, "log": "epoch 3/20", "epoch": 3, "epochs": 20}))
+        check("poll running", web._poll_once(job) is False)
+        state = client.get("/api/train/status").json()
+        check(
+            "status epoch and elapsed",
+            state["status"] == "running" and state["epoch"] == 3 and state["epochs"] == 20 and state["worker_reachable"] is True and state["elapsed_s"] is not None,
+            str(state),
+        )
+        replies.append(Reply(200, {"job_id": "abc", "status": "done", "progress": 1, "log": "weights mal.pt", "model_name": "mal", "classes": [], "backup": None}))
+        check("poll done", web._poll_once(job) is True)
+        state = client.get("/api/train/status").json()
+        check("done applied", state["status"] == "done" and web.db.get_settings()["inference_model_name"] == "mal", str(state))
+
+        job = new_job("running", "", {"model_name": "x", "remote_id": "gone", "worker_url": "http://w"})
+        replies.append(Reply(404, {"detail": "Training job was not found"}))
+        check("poll lost job", web._poll_once(job) is True)
+        check("lost job failed", client.get("/api/train/status").json()["status"] == "failed")
+
+        job = new_job("running", "", {"model_name": "y", "remote_id": "r1", "worker_url": "http://w"})
+        replies.append(Reply(200, {"job_id": "r1", "status": "failed", "log": "Training failed: boom"}))
+        check("poll worker failure", web._poll_once(job) is True)
+        failed = client.get("/api/train/status").json()
+        check("worker failure decides", failed["status"] == "failed" and "boom" in failed["log"], str(failed))
+
+        # A run the old 2 minute timeout marked failed is followed again and finishes when the worker does.
+        job = new_job("failed", "6 images\nTraining status timed out", {"model_name": "mal2", "worker_url": "http://w"})
+        state = client.get("/api/train/status").json()
+        check("legacy timeout resumed", state["status"] == "running" and "timed out" not in state["log"], str(state))
+        replies.append(Reply(200, {"job_id": "zz", "status": "done", "log": "weights mal2.pt", "model_name": "mal2", "classes": []}))
+        check("legacy poll done", web._poll_once(job) is True)
+        check("legacy result applied", web.db.get_settings()["inference_model_name"] == "mal2")
+        again = client.get("/api/train/status").json()
+        check("legacy resumed once", again["status"] == "done", str(again))
+    finally:
+        web.httpx.get = real_get
+        web._ensure_poller = real_ensure
+
+
+
 if __name__ == "__main__":
     import subprocess
 
@@ -987,3 +1066,4 @@ if __name__ == "__main__":
         verify_worker()
     else:
         raise SystemExit(f"unknown target {which}")
+

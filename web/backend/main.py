@@ -517,11 +517,148 @@ def _train_plan(mode: str, model_name: str, settings: dict) -> dict:
     }
 
 
+TRAIN_POLL_SECONDS = float(os.environ.get("TRAIN_POLL_SECONDS", "1"))
+TRAIN_RETRY_SECONDS = float(os.environ.get("TRAIN_RETRY_SECONDS", "3"))
+LEGACY_TIMEOUT_LINE = "Training status timed out"
+_pollers: dict[int, threading.Thread] = {}
+_pollers_lock = threading.Lock()
+
+
+def _read_note(job_id: int) -> dict:
+    row = db.get_conn().execute("SELECT message FROM train_jobs WHERE id = ?", (job_id,)).fetchone()
+    try:
+        note = json.loads(row["message"]) if row and row["message"] else {}
+    except ValueError:
+        note = {}
+    return note if isinstance(note, dict) else {}
+
+
+def _mark_skus(status: str, classes: list[str] | None = None) -> None:
+    with db._lock:
+        conn = db.get_conn()
+        if classes:
+            conn.execute(
+                "UPDATE skus SET model_status = ?, updated_at = ? WHERE sku IN ({})".format(",".join("?" * len(classes))),
+                (status, iso_now(), *classes),
+            )
+        else:
+            conn.execute("UPDATE skus SET model_status = ?, updated_at = ? WHERE model_status = 'training'", (status, iso_now()))
+        conn.commit()
+
+
+def _set_job(job_id: int, status: str, log: str, progress: float) -> None:
+    with db._lock:
+        conn = db.get_conn()
+        conn.execute(
+            "UPDATE train_jobs SET log = ?, progress = ?, status = ?, finished_at = ? WHERE id = ?",
+            (log, progress, status, iso_now() if status in ("done", "failed") else None, job_id),
+        )
+        conn.commit()
+
+
+def _finish_failed(job_id: int, line: str) -> None:
+    _append_train_log(job_id, line, 1, "failed")
+    _mark_skus("failed")
+
+
+def _finish_done(job_id: int, body: dict) -> None:
+    """The worker saved the model and made it active; mirror that here."""
+    note = _read_note(job_id)
+    model_name = body.get("model_name") or note.get("model_name")
+    if model_name:
+        db.update_settings({"inference_model_name": model_name})
+    _train_note(job_id, {"backup": body.get("backup")})
+    _set_job(job_id, "done", body.get("log") or "", 1)
+    _mark_skus("ready", body.get("classes") or [])
+
+
+def _poll_once(job_id: int) -> bool:
+    """One status check against the worker. Returns True once the run has finished either way."""
+    note = _read_note(job_id)
+    row = db.get_conn().execute("SELECT status FROM train_jobs WHERE id = ?", (job_id,)).fetchone()
+    if row is None or row["status"] != "running":
+        return True
+    base = note.get("worker_url") or _worker_base(db.get_settings())
+    remote_id = note.get("remote_id")
+    try:
+        probe = httpx.get(base + "/train/status", params={"job_id": remote_id} if remote_id else None, timeout=5)
+        body = probe.json() if probe.status_code < 400 else {}
+    except (httpx.HTTPError, ValueError):
+        _train_note(job_id, {"worker_reachable": False})
+        return False
+    if probe.status_code == 404 or body.get("status") == "idle":
+        _finish_failed(job_id, "The worker no longer has this training run. It may have restarted, so the run did not finish.")
+        return True
+    if probe.status_code >= 400:
+        _train_note(job_id, {"worker_reachable": False})
+        return False
+    if not remote_id and note.get("model_name") and body.get("model_name") not in (None, note.get("model_name")):
+        _finish_failed(job_id, "The worker's latest training run is for a different model, so this run's result is unknown.")
+        return True
+    extra = {"worker_reachable": True, "epoch": body.get("epoch"), "epochs": body.get("epochs")}
+    if not remote_id and body.get("job_id"):
+        extra["remote_id"] = body.get("job_id")
+    _train_note(job_id, extra)
+    status = body.get("status") or "running"
+    if status == "done":
+        _finish_done(job_id, body)
+        return True
+    if status == "failed":
+        _set_job(job_id, "failed", body.get("log") or "Training failed on the worker", 1)
+        _mark_skus("failed")
+        return True
+    if body.get("log"):
+        _set_job(job_id, "running", body["log"], float(body.get("progress") or 0))
+    return False
+
+
+def _poll_train(job_id: int) -> None:
+    """Follow a worker run until the worker itself reports done or failed. There is no time limit."""
+    while True:
+        note_before = _read_note(job_id)
+        try:
+            finished = _poll_once(job_id)
+        except Exception:  # noqa: BLE001
+            finished = False
+        if finished:
+            return
+        reachable = _read_note(job_id).get("worker_reachable", note_before.get("worker_reachable", True))
+        time.sleep(TRAIN_POLL_SECONDS if reachable else TRAIN_RETRY_SECONDS)
+
+
+def _ensure_poller(job_id: int) -> None:
+    with _pollers_lock:
+        current = _pollers.get(job_id)
+        if current is not None and current.is_alive():
+            return
+        thread = threading.Thread(target=_poll_train, args=(job_id,), daemon=True)
+        _pollers[job_id] = thread
+        thread.start()
+
+
+def _resume_training() -> None:
+    """Follow the latest run after a console restart, or one that the old 2 minute timeout marked failed."""
+    conn = db.get_conn()
+    row = conn.execute("SELECT * FROM train_jobs ORDER BY id DESC LIMIT 1").fetchone()
+    if row is None:
+        return
+    job_id = int(row["id"])
+    if row["status"] == "failed" and (row["log"] or "").rstrip().endswith(LEGACY_TIMEOUT_LINE):
+        note = _read_note(job_id)
+        if note.get("model_name") and not note.get("legacy_checked"):
+            _train_note(job_id, {"legacy_checked": True})
+            log = (row["log"] or "").rstrip()[: -len(LEGACY_TIMEOUT_LINE)].rstrip()
+            _set_job(job_id, "running", log, float(row["progress"] or 0))
+            _ensure_poller(job_id)
+        return
+    if row["status"] == "running":
+        _ensure_poller(job_id)
+
+
 def _forward_train(job_id: int, settings: dict, blob: bytes, plan: dict) -> None:
     model_name = plan["target"]
     base = _worker_base(settings)
     url = base + "/train"
-    status_url = base + "/train/status"
     try:
         response = httpx.post(
             url,
@@ -533,66 +670,16 @@ def _forward_train(job_id: int, settings: dict, blob: bytes, plan: dict) -> None
             },
             timeout=30,
         )
-        if response.status_code == 409:
-            _append_train_log(job_id, _worker_detail(response), 1, "failed")
-            conn = db.get_conn()
-            conn.execute(
-                "UPDATE skus SET model_status = 'failed', updated_at = ? WHERE model_status = 'training'",
-                (iso_now(),),
-            )
-            conn.commit()
-            return
-        response.raise_for_status()
-        payload = response.json()
-        _append_train_log(job_id, f"Queued on {url} as job {payload.get('job_id', '')}".strip(), 0.1, "running")
-        remote_id = payload.get("job_id")
-        for _ in range(120):
-            time.sleep(1)
-            probe = httpx.get(status_url, params={"job_id": remote_id} if remote_id else None, timeout=5)
-            body = probe.json()
-            progress = float(body.get("progress") or 0)
-            status = body.get("status") or "running"
-            log_tail = body.get("log") or ""
-            if log_tail:
-                conn = db.get_conn()
-                conn.execute(
-                    "UPDATE train_jobs SET log = ?, progress = ?, status = ? WHERE id = ?",
-                    (log_tail, progress, "running" if status == "running" else status, job_id),
-                )
-                conn.commit()
-            if status in ("done", "failed"):
-                if status == "done":
-                    db.update_settings({"inference_model_name": model_name})
-                    _train_note(job_id, {"backup": body.get("backup")})
-                    classes = body.get("classes") or []
-                    if classes:
-                        conn = db.get_conn()
-                        conn.execute(
-                            "UPDATE skus SET model_status = 'ready', updated_at = ? WHERE sku IN ({})".format(
-                                ",".join("?" * len(classes))
-                            ),
-                            (iso_now(), *classes),
-                        )
-                        conn.commit()
-                return
-        _append_train_log(job_id, "Training status timed out", 1, "failed")
-    except httpx.TransportError:
-        detail = "Inference worker not found"
-        _append_train_log(job_id, detail, 1, "failed")
-        conn = db.get_conn()
-        conn.execute(
-            "UPDATE skus SET model_status = 'failed', updated_at = ? WHERE model_status = 'training'",
-            (iso_now(),),
-        )
-        conn.commit()
-    except Exception as exc:  # noqa: BLE001
-        _append_train_log(job_id, f"Training request failed: {exc}", 1, "failed")
-        conn = db.get_conn()
-        conn.execute(
-            "UPDATE skus SET model_status = 'failed', updated_at = ? WHERE model_status = 'training'",
-            (iso_now(),),
-        )
-        conn.commit()
+    except httpx.HTTPError:
+        _finish_failed(job_id, "Inference worker not found")
+        return
+    if response.status_code >= 400:
+        _finish_failed(job_id, _worker_detail(response))
+        return
+    payload = response.json()
+    _train_note(job_id, {"remote_id": payload.get("job_id"), "worker_url": base, "worker_reachable": True})
+    _append_train_log(job_id, f"Queued on {url} as job {payload.get('job_id', '')}".strip(), 0.05, "running")
+    _ensure_poller(job_id)
 
 
 def _build_dataset_zip(samples: list[dict]) -> tuple[bytes, list[str]]:
@@ -678,6 +765,10 @@ def _startup() -> None:
     db.get_conn()
     mqtt_log.listener.start()
     waves.sender.start()
+    try:
+        _resume_training()
+    except Exception:  # noqa: BLE001
+        pass
 
 
 @app.on_event("shutdown")
@@ -1542,16 +1633,22 @@ def train(mode: str = "scratch", model_name: str = "", sku_id: int | None = None
 
 @app.get("/api/train/status")
 def train_status() -> dict:
+    _resume_training()
     conn = db.get_conn()
     row = conn.execute("SELECT * FROM train_jobs ORDER BY id DESC LIMIT 1").fetchone()
     if row is None:
         return {"status": "idle", "progress": 0, "log": ""}
     out = dict(row)
+    note = _read_note(int(row["id"]))
+    for key in ("mode", "base", "model_name", "backup", "epoch", "epochs"):
+        out[key] = note.get(key)
+    out["worker_reachable"] = bool(note.get("worker_reachable", True)) if row["status"] == "running" else True
     try:
-        note = json.loads(out.get("message") or "{}")
-    except ValueError:
-        note = {}
-    out.update({key: note.get(key) for key in ("mode", "base", "model_name", "backup")})
+        started = datetime.fromisoformat(row["started_at"])
+        ended = datetime.fromisoformat(row["finished_at"]) if row["finished_at"] else datetime.now(timezone.utc)
+        out["elapsed_s"] = max(0, int((ended - started).total_seconds()))
+    except (TypeError, ValueError):
+        out["elapsed_s"] = None
     return out
 
 

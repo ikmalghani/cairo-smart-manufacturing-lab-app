@@ -23,6 +23,8 @@ services:
     environment:
       DATA_DIR: /data
       MODEL_PATH: /data/models/detector.pt
+    # PyTorch data loaders share tensors through /dev/shm; Docker's 64 MB default is too small for training.
+    shm_size: "2gb"
     restart: unless-stopped
 
 volumes:

@@ -15,6 +15,10 @@ RUN pip install --no-cache-dir -r requirements.txt \
     && pip install --no-cache-dir ultralytics==8.3.49 \
     && if [ -n "$TORCH_INDEX" ]; then pip install --no-cache-dir torch torchvision --index-url "$TORCH_INDEX"; fi
 
+# Base weights for from-scratch training, so training does not download them at run time.
+RUN mkdir -p /opt/weights \
+    && python -c "import urllib.request; urllib.request.urlretrieve('https://github.com/ultralytics/assets/releases/download/v8.3.0/yolov8n.pt', '/opt/weights/yolov8n.pt')"
+
 COPY app /app/app
 ENV DATA_DIR=/data \
     MODEL_PATH=/data/models/detector.pt

@@ -18,6 +18,12 @@ import type { Sample, Sku, TrainStatus, WorkerModel } from "../types";
 
 type Point = { x: number; y: number };
 
+function formatElapsed(seconds: number) {
+  const m = Math.floor(seconds / 60);
+  const s = seconds % 60;
+  return `${m}:${String(s).padStart(2, "0")}`;
+}
+
 export function CapturePage() {
   const [skus, setSkus] = useState<Sku[]>([]);
   const [skuId, setSkuId] = useState<number | null>(null);
@@ -333,6 +339,13 @@ export function CapturePage() {
               {train.base ? <span className="num text-muted">{" from " + train.base}</span> : null}
             </p>
           ) : null}
+          {train?.status === "running" ? (
+            <p className="num text-[12px] text-secondary">
+              {train.elapsed_s != null ? formatElapsed(train.elapsed_s) : ""}
+              {train.epoch && train.epochs ? ` · epoch ${train.epoch}/${train.epochs}` : train.epochs ? ` · ${train.epochs} epochs, starting` : ""}
+            </p>
+          ) : null}
+          {train?.status === "running" && train.worker_reachable === false ? <Notice tone="err">Worker not reachable, retrying</Notice> : null}
           {train?.backup ? (
             <p className="text-[13px] text-secondary">
               Backup kept as <span className="num text-ink">{train.backup}</span>

@@ -168,6 +168,10 @@ export type TrainStatus = {
   base?: string | null;
   model_name?: string | null;
   backup?: string | null;
+  epoch?: number | null;
+  epochs?: number | null;
+  elapsed_s?: number | null;
+  worker_reachable?: boolean;
 };
 
 export type TrainPlan = {

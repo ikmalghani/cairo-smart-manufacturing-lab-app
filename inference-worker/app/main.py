@@ -29,6 +29,9 @@ from .catalog import (
     read_classes,
 )
 
+# yolov8n.pt is baked into the image so a from-scratch run never needs the internet.
+_BAKED = Path("/opt/weights/yolov8n.pt")
+BASE_WEIGHTS = os.environ.get("BASE_WEIGHTS") or (str(_BAKED) if _BAKED.is_file() else "yolov8n.pt")
 DATA_DIR = Path(os.environ.get("DATA_DIR", Path(__file__).resolve().parent.parent / "data"))
 
 app = FastAPI(title="UTM inference worker", version="1.0.0")
@@ -205,11 +208,14 @@ def _train(job_id: str, raw: bytes, model_name: str, base: Path | None, base_nam
             model = YOLO(str(base))
         else:
             _log(job_id, "Training from scratch from yolov8n.pt", 0.05, "running")
-            model = YOLO("yolov8n.pt")
+            model = YOLO(BASE_WEIGHTS)
 
         def on_epoch(trainer) -> None:  # noqa: ANN001
             epoch = int(getattr(trainer, "epoch", 0)) + 1
             total = int(getattr(trainer, "epochs", 1)) or 1
+            with _lock:
+                _jobs[job_id]["epoch"] = epoch
+                _jobs[job_id]["epochs"] = total
             _log(job_id, f"epoch {epoch}/{total}", epoch / total, "running")
 
         try:
@@ -217,6 +223,10 @@ def _train(job_id: str, raw: bytes, model_name: str, base: Path | None, base_nam
         except Exception:
             pass
         epochs = 20 if count < 60 else 40
+        with _lock:
+            _jobs[job_id]["epochs"] = epochs
+        device, _gpu = device_info()
+        _log(job_id, f"Training {epochs} epochs on {device}", 0.05, "running")
         model.train(
             data=str(yaml_path),
             epochs=epochs,
@@ -227,6 +237,7 @@ def _train(job_id: str, raw: bytes, model_name: str, base: Path | None, base_nam
             project=str(work / "runs"),
             name="train",
             exist_ok=True,
+            plots=False,
         )
         best = work / "runs" / "train" / "weights" / "best.pt"
         if not best.is_file():
@@ -302,6 +313,9 @@ async def train(
             "base": base,
             "base_model": base_name,
             "backup": None,
+            "epoch": 0,
+            "epochs": None,
+            "started_at": time.time(),
         }
     # Fine-tuning reads the active weights from a private copy, so the run is unaffected by later changes.
     if base_path is not None:
