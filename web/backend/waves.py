@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import threading
 import uuid
 from datetime import datetime
@@ -36,19 +37,49 @@ def ack_timeout() -> float:
         return 15.0
 
 
-def new_wave_no() -> str:
-    base = datetime.now(KL).strftime("WAVE-APP-%Y%m%d%H%M%S")
+APP_SEQ_START = 9001
+
+
+def _app_seqs() -> tuple[set[int], set[int]]:
+    """Sequence numbers this month's app waves and orders already used."""
+    now = datetime.now(KL)
+    wave_re = re.compile(rf"^WAVE-{now:%y%m}(\d{{4,}})$")
+    order_re = re.compile(rf"^ORD-{now:%Y%m}-(\d{{4,}})$")
+    waves_used: set[int] = set()
+    orders_used: set[int] = set()
     conn = db.get_conn()
-    taken = {
-        row["wave_no"]
-        for row in conn.execute("SELECT wave_no FROM waves WHERE wave_no = ? OR wave_no LIKE ?", (base, base + "-%"))
-    }
-    if base not in taken:
-        return base
-    number = 2
-    while f"{base}-{number}" in taken:
-        number += 1
-    return f"{base}-{number}"
+    for row in conn.execute("SELECT wave_no, payload FROM waves"):
+        found = wave_re.match(str(row["wave_no"] or ""))
+        if found:
+            waves_used.add(int(found.group(1)))
+        try:
+            payload = json.loads(row["payload"] or "{}")
+        except ValueError:
+            continue
+        for order in payload.get("orders") or []:
+            hit = order_re.match(str(order.get("orderNo") or "")) if isinstance(order, dict) else None
+            if hit:
+                orders_used.add(int(hit.group(1)))
+    return waves_used, orders_used
+
+
+def _next(used: set[int]) -> int:
+    number = max([APP_SEQ_START - 1, *used]) + 1
+    return number
+
+
+def new_wave_no() -> str:
+    """WMS-style wave number, WAVE-YYMM####, counting from 9001 each month."""
+    used, _ = _app_seqs()
+    return f"WAVE-{datetime.now(KL):%y%m}{_next(used):04d}"
+
+
+def new_order_nos(count: int = 1) -> list[str]:
+    """WMS-style order numbers, ORD-YYYYMM-####, counting from 9001 each month."""
+    _, used = _app_seqs()
+    start = _next(used)
+    month = f"{datetime.now(KL):%Y%m}"
+    return [f"ORD-{month}-{start + offset:04d}" for offset in range(max(1, count))]
 
 
 def client_id() -> str:
@@ -613,4 +644,8 @@ def copy_wave(wave_id: int) -> dict | None:
         return None
     draft = dict(current["request"])
     draft["waveNo"] = new_wave_no()
+    orders = [dict(order) for order in draft.get("orders") or []]
+    for order, number in zip(orders, new_order_nos(len(orders))):
+        order["orderNo"] = number
+    draft["orders"] = orders
     return draft

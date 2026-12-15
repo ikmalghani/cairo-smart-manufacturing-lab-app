@@ -6,29 +6,46 @@ import type { Sku, WaveDraft, WaveRecord, WaveStatus } from "../types";
 
 const UOMS = ["EA", "CTN", "PK", "RL"];
 
-function stamp() {
+function monthParts() {
   const parts = new Intl.DateTimeFormat("en-GB", {
     timeZone: "Asia/Kuala_Lumpur",
     year: "numeric",
     month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-    hour12: false,
   }).formatToParts(new Date());
   const get = (type: string) => parts.find((part) => part.type === type)?.value ?? "";
-  return `${get("year")}${get("month")}${get("day")}${get("hour")}${get("minute")}${get("second")}`;
+  return { year: get("year"), month: get("month") };
 }
 
-function blankDraft(warehouseId = "WH01"): WaveDraft {
-  const when = stamp();
+// WMS format: WAVE-YYMM#### and ORD-YYYYMM-####. App numbers count from 9001 each month.
+function fallbackWaveNo() {
+  const { year, month } = monthParts();
+  return `WAVE-${year.slice(2)}${month}9001`;
+}
+
+function fallbackOrderNo() {
+  const { year, month } = monthParts();
+  return `ORD-${year}${month}-9001`;
+}
+
+function nextOrderNo(orders: WaveDraft["orders"]) {
+  let best: { prefix: string; number: number; width: number } | null = null;
+  for (const order of orders) {
+    const found = /^(ORD-\d{6}-)(\d{4,})$/.exec(order.orderNo.trim());
+    if (found && (!best || Number(found[2]) > best.number)) {
+      best = { prefix: found[1], number: Number(found[2]), width: found[2].length };
+    }
+  }
+  if (!best) return fallbackOrderNo();
+  return `${best.prefix}${String(best.number + 1).padStart(best.width, "0")}`;
+}
+
+function blankDraft(warehouseId = "WH01", waveNo = fallbackWaveNo(), orderNo = fallbackOrderNo()): WaveDraft {
   return {
-    waveNo: `WAVE-APP-${when}`,
+    waveNo,
     warehouseId,
     orders: [
       {
-        orderNo: `ORD-APP-${when}`,
+        orderNo,
         consigneeId: "CUST-101",
         route: "ALPHAA-1",
         stop: "Stop A1",
@@ -80,7 +97,7 @@ export function WavesPage() {
     waveDefaults()
       .then((data) => {
         setStatus(data);
-        setDraft(blankDraft(data.warehouse_id || "WH01"));
+        setDraft(blankDraft(data.warehouse_id || "WH01", data.wave_no || undefined, data.order_no || undefined));
       })
       .catch((err: unknown) => setError(err instanceof Error ? err.message : "Could not load wave defaults"));
     listWaves()
@@ -158,6 +175,24 @@ export function WavesPage() {
     try {
       const saved = await sendWave(draft);
       setResult(saved);
+      // Move the draft on to fresh numbers so a second send never reuses this wave's numbers.
+      try {
+        const fresh = await waveDefaults();
+        setDraft((current) => {
+          let orderNo = fresh.order_no || nextOrderNo(current.orders);
+          return {
+            ...current,
+            waveNo: fresh.wave_no || current.waveNo,
+            orders: current.orders.map((order, index) => {
+              if (index === 0) return { ...order, orderNo };
+              orderNo = nextOrderNo([{ ...order, orderNo }]);
+              return { ...order, orderNo };
+            }),
+          };
+        });
+      } catch {
+        // Keep the draft as it is if the defaults can't be read.
+      }
       const data = await listWaves();
       setHistory(data.waves);
     } catch (err) {
@@ -301,7 +336,7 @@ export function WavesPage() {
                   orders: [
                     ...current.orders,
                     {
-                      orderNo: `ORD-APP-${stamp()}-${current.orders.length + 1}`,
+                      orderNo: nextOrderNo(current.orders),
                       consigneeId: "CUST-101",
                       route: "ALPHAA-1",
                       stop: "Stop A1",

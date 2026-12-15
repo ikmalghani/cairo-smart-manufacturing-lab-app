@@ -140,6 +140,7 @@ export type WaveStatus = {
   warning: string | null;
   warehouse_id: string;
   wave_no?: string;
+  order_no?: string;
   consignee_id?: string;
   route?: string;
   stop?: string;

@@ -1214,6 +1214,7 @@ def wave_status() -> dict:
 def wave_defaults() -> dict:
     state = waves.sender.status()
     state["wave_no"] = waves.new_wave_no()
+    state["order_no"] = waves.new_order_nos(1)[0]
     state["consignee_id"] = waves.DEFAULT_CONSIGNEE
     state["route"] = waves.DEFAULT_ROUTE
     state["stop"] = waves.DEFAULT_STOP

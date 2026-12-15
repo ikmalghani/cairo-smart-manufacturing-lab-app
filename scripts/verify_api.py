@@ -7,6 +7,7 @@ import importlib.util
 import threading
 import io
 import json
+import re
 import os
 import sys
 import tempfile
@@ -432,7 +433,8 @@ def verify_web() -> None:
         check(
             "wave copy",
             copied["waveNo"] != "WAVE-OK"
-            and copied["waveNo"].startswith("WAVE-APP-")
+            and re.match(r"^WAVE-\d{4}9\d{3}$", copied["waveNo"]) is not None
+            and re.match(r"^ORD-\d{6}-9\d{3}$", copied["orders"][0]["orderNo"]) is not None
             and copied["orders"][0]["lines"][0]["sku_id"] == cookie_id
             and len(waves.sender.published) == published_before_copy,
         )
