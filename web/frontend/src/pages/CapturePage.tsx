@@ -9,10 +9,10 @@ import {
   listModels,
   listSkus,
   saveBBox,
-  startTrain,
   trainStatus,
 } from "../api";
 import type { OutletContext } from "../components/Shell";
+import { TrainDialog } from "../components/TrainDialog";
 import { Button, Field, Notice, SelectInput, TextInput } from "../components/ui";
 import type { Sample, Sku, TrainStatus, WorkerModel } from "../types";
 
@@ -27,7 +27,7 @@ export function CapturePage() {
   const [first, setFirst] = useState<Point | null>(null);
   const [hover, setHover] = useState<Point | null>(null);
   const [train, setTrain] = useState<TrainStatus | null>(null);
-  const [modelName, setModelName] = useState("app-trained");
+  const [dialog, setDialog] = useState<"finetune" | "scratch" | null>(null);
   const [workerModels, setWorkerModels] = useState<WorkerModel[]>([]);
   const [workerError, setWorkerError] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
@@ -52,13 +52,21 @@ export function CapturePage() {
     setActive((current) => data.samples.find((sample) => sample.id === current?.id) ?? data.samples[0] ?? null);
   }
 
-  useEffect(() => {
+  function refreshModels() {
     listModels()
       .then((data) => {
         setWorkerModels(data.models);
         setWorkerError(null);
       })
       .catch((err: unknown) => setWorkerError(err instanceof Error ? err.message : "Inference worker not found"));
+  }
+
+  useEffect(refreshModels, []);
+
+  useEffect(() => {
+    trainStatus()
+      .then(setTrain)
+      .catch(() => undefined);
   }, []);
 
   useEffect(() => {
@@ -78,7 +86,10 @@ export function CapturePage() {
       trainStatus()
         .then((next) => {
           setTrain(next);
-          if (next.status !== "running" && skuId != null) loadSkus(skuId).catch(() => undefined);
+          if (next.status !== "running") {
+            refreshModels();
+            if (skuId != null) loadSkus(skuId).catch(() => undefined);
+          }
         })
         .catch(() => undefined);
     }, 700);
@@ -174,20 +185,18 @@ export function CapturePage() {
     if (skuId != null) await loadSamples(skuId);
   }
 
-  async function onTrain() {
+  async function onTrainStarted() {
+    setDialog(null);
     setError(null);
-    setBusy(true);
     try {
-      await startTrain(modelName.trim() || "app-trained");
       setTrain(await trainStatus());
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Training did not start");
-    } finally {
-      setBusy(false);
+      setError(err instanceof Error ? err.message : "Could not read the training status");
     }
   }
 
-  const importedClash = workerModels.some((model) => model.name === modelName.trim() && model.origin === "imported");
+  const activeModel = workerModels.find((model) => model.active) ?? null;
+  const running = train?.status === "running";
 
   const previewBox = (() => {
     if (first && hover) {
@@ -301,21 +310,34 @@ export function CapturePage() {
           ))}
         </div>
         <div className="mt-auto flex flex-col gap-3">
-          <p className="text-[13px] text-secondary">Trains one YOLOv8n from every annotated SKU into a named worker model</p>
-          <Field label="Target model" hint="Imported weights, including detector, are left unchanged">
-            <TextInput className="num" value={modelName} onChange={(event) => setModelName(event.target.value)} />
-          </Field>
-          <Button
-            type="button"
-            onClick={onTrain}
-            disabled={busy || train?.status === "running" || Boolean(workerError) || Boolean(importedClash) || !modelName.trim()}
-          >
-            Train YOLOv8n
-          </Button>
-          {importedClash ? (
-            <Notice tone="err">{`${modelName.trim()} is an imported model and will not be overwritten. Choose a different name.`}</Notice>
-          ) : null}
+          <p className="text-[13px] text-secondary">
+            Trains on every annotated SKU. Train continues the active model; train from scratch starts from yolov8n.pt.
+          </p>
+          <p className="text-[13px] text-secondary">
+            Active model: <span className="num text-ink">{activeModel ? activeModel.name : "none"}</span>
+          </p>
+          <div className="flex flex-wrap gap-2">
+            <Button type="button" onClick={() => setDialog("finetune")} disabled={busy || running || Boolean(workerError) || !activeModel}>
+              Train {activeModel ? activeModel.name : ""}
+            </Button>
+            <Button type="button" tone="quiet" onClick={() => setDialog("scratch")} disabled={busy || running || Boolean(workerError)}>
+              Train from scratch
+            </Button>
+          </div>
+          {!activeModel && !workerError ? <Notice tone="err">No active model. Set one on the Models page, or train from scratch.</Notice> : null}
           {workerError ? <Notice tone="err">{workerError}</Notice> : null}
+          {train?.model_name ? (
+            <p className="text-[13px] text-secondary">
+              {train.status === "running" ? "Training " : train.status === "done" ? "Trained " : train.status === "failed" ? "Failed: " : ""}
+              <span className="num text-ink">{train.model_name}</span>
+              {train.base ? <span className="num text-muted">{" from " + train.base}</span> : null}
+            </p>
+          ) : null}
+          {train?.backup ? (
+            <p className="text-[13px] text-secondary">
+              Backup kept as <span className="num text-ink">{train.backup}</span>
+            </p>
+          ) : null}
           <div className="h-1 overflow-hidden rounded-[4px] bg-raised">
             <div className="h-full bg-ink" style={{ width: `${Math.round((train?.progress ?? 0) * 100)}%`, transition: "width 150ms cubic-bezier(0.22, 1, 0.36, 1)" }} />
           </div>
@@ -326,6 +348,7 @@ export function CapturePage() {
           )}
         </div>
       </section>
+      {dialog ? <TrainDialog mode={dialog} onClose={() => setDialog(null)} onStarted={onTrainStarted} /> : null}
     </div>
   );
 }

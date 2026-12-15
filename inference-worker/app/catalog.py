@@ -20,6 +20,8 @@ DATA_DIR = Path(os.environ.get("DATA_DIR", Path(__file__).resolve().parent.paren
 _MODEL_FILE = Path(os.environ.get("MODEL_PATH", DATA_DIR / "models" / "detector.pt"))
 MODELS_DIR = _MODEL_FILE.parent if _MODEL_FILE.suffix == ".pt" else _MODEL_FILE
 CATALOG_PATH = MODELS_DIR / "catalog.json"
+ORIGINS = ("trained", "imported", "backup")
+EXISTING_POLICIES = ("protect-imported", "backup")
 _NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 _lock = threading.RLock()
 _class_cache: dict[tuple[str, int], list[str] | None] = {}
@@ -43,6 +45,10 @@ def normalize_name(raw: str) -> str:
 
 def refuse_imported(name: str) -> str:
     return f"{name} is an imported model and will not be overwritten. Choose a different name."
+
+
+def refuse_backup(name: str) -> str:
+    return f"{name} is a backup and will not be overwritten. Choose a different name."
 
 
 def import_exists(name: str) -> str:
@@ -80,12 +86,12 @@ def _reconcile_unlocked() -> dict:
     changed = False
     for name in list(models):
         origin = (models.get(name) or {}).get("origin")
-        if origin not in ("trained", "imported") or not model_file(name).is_file():
+        if origin not in ORIGINS or not model_file(name).is_file():
             # A missing file is not deleted here; the entry is only stale metadata.
             if not model_file(name).is_file():
                 models.pop(name, None)
                 changed = True
-            elif origin not in ("trained", "imported"):
+            elif origin not in ORIGINS:
                 models[name] = {"origin": "imported"}
                 changed = True
     for path in sorted(MODELS_DIR.glob("*.pt")):
@@ -113,6 +119,10 @@ def _reconcile_unlocked() -> dict:
 def reconcile() -> dict:
     with _lock:
         return _reconcile_unlocked()
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
 def _modified(path: Path) -> str:
@@ -153,10 +163,13 @@ def describe() -> dict:
             if not path.is_file():
                 continue
             stat = path.stat()
+            entry = data["models"][name]
             rows.append(
                 {
                     "name": name,
-                    "origin": data["models"][name].get("origin") or "imported",
+                    "origin": entry.get("origin") or "imported",
+                    "trained_at": entry.get("trained_at"),
+                    "backup_of": entry.get("backup_of"),
                     "size": stat.st_size,
                     "modified": _modified(path),
                     "classes": read_classes(path),
@@ -182,29 +195,67 @@ def active_file() -> Path | None:
     return path if path.is_file() else None
 
 
-def assert_trainable(name: str) -> str:
+def _check_existing(data: dict, name: str, existing: str) -> None:
+    if existing not in EXISTING_POLICIES:
+        raise ModelGuard(400, f"Unknown overwrite policy {existing}")
+    current = data["models"].get(name)
+    if not current:
+        return
+    origin = current.get("origin")
+    if origin == "backup":
+        raise ModelGuard(409, refuse_backup(name))
+    if origin == "imported" and existing != "backup":
+        raise ModelGuard(409, refuse_imported(name))
+
+
+def assert_trainable(name: str, existing: str = "protect-imported") -> str:
     name = normalize_name(name)
     with _lock:
-        data = _reconcile_unlocked()
-        current = data["models"].get(name)
-        if current and current.get("origin") == "imported":
-            raise ModelGuard(409, refuse_imported(name))
+        _check_existing(_reconcile_unlocked(), name, existing)
     return name
 
 
-def publish_trained(name: str, source: Path) -> None:
+def _backup_name(data: dict, name: str) -> str:
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    candidate = f"{name}-bak-{stamp}"
+    counter = 2
+    while candidate in data["models"] or model_file(candidate).exists():
+        candidate = f"{name}-bak-{stamp}-{counter}"
+        counter += 1
+    return candidate
+
+
+def publish_trained(name: str, source: Path, existing: str = "protect-imported") -> str | None:
+    """Copy trained weights to <name>.pt. Returns the backup name when a file was replaced."""
     name = normalize_name(name)
     with _lock:
         data = _reconcile_unlocked()
-        current = data["models"].get(name)
-        if current and current.get("origin") == "imported":
-            raise ModelGuard(409, refuse_imported(name))
+        _check_existing(data, name, existing)
         dest = model_file(name)
         dest.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(source, dest)
-        data["models"][name] = {"origin": "trained"}
+        previous = data["models"].get(name) or {}
+        backup: str | None = None
+        if dest.is_file():
+            backup = _backup_name(data, name)
+            shutil.copy2(dest, model_file(backup))
+            data["models"][backup] = {
+                "origin": "backup",
+                "backup_of": name,
+                "was": previous.get("origin") or "imported",
+                "created_at": _now(),
+            }
+            _save(data)
+        temp = dest.with_suffix(".pt.partial")
+        shutil.copyfile(source, temp)
+        temp.replace(dest)
+        # An imported model that was fine-tuned stays imported; the file has simply been trained further.
+        entry = dict(previous) if previous else {}
+        entry["origin"] = previous.get("origin") or "trained"
+        entry["trained_at"] = _now()
+        data["models"][name] = entry
         _save(data)
         _class_cache.clear()
+        return backup
 
 
 def import_weights(name: str, payload: bytes) -> dict:

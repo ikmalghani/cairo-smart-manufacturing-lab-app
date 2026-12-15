@@ -164,11 +164,28 @@ export type TrainStatus = {
   status: string;
   progress: number;
   log: string;
+  mode?: "finetune" | "scratch" | null;
+  base?: string | null;
+  model_name?: string | null;
+  backup?: string | null;
+};
+
+export type TrainPlan = {
+  mode: "finetune" | "scratch";
+  active: string | null;
+  target: string;
+  target_editable: boolean;
+  target_exists: boolean;
+  will_backup: boolean;
+  blocked: string | null;
+  confirm: string;
 };
 
 export type WorkerModel = {
   name: string;
-  origin: "trained" | "imported";
+  origin: "trained" | "imported" | "backup";
+  trained_at?: string | null;
+  backup_of?: string | null;
   size: number;
   modified: string;
   classes: string[] | null;

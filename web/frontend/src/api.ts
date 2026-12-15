@@ -11,6 +11,7 @@ import type {
   WaveRecord,
   WaveStatus,
   TelemetryPoint,
+  TrainPlan,
   TrainStatus,
   WorkerModel,
   WmsMatchPreview,
@@ -90,9 +91,11 @@ export const captureFrame = (sku_id: number) =>
 export const saveBBox = (id: number, bbox: number[]) =>
   request<Sample>(`/api/samples/${id}`, { method: "PUT", body: JSON.stringify({ bbox }) });
 export const deleteSample = (id: number) => request<{ ok: boolean }>(`/api/samples/${id}`, { method: "DELETE" });
-export const startTrain = (model_name: string) =>
+export const trainPlan = (mode: "finetune" | "scratch", model_name = "") =>
+  request<TrainPlan>(`/api/train/plan?mode=${mode}&model_name=${encodeURIComponent(model_name)}`);
+export const startTrain = (mode: "finetune" | "scratch", model_name = "") =>
   request<{ ok: boolean; job_id: number; classes: string[]; images: number; model_name: string }>(
-    `/api/train?model_name=${encodeURIComponent(model_name)}`,
+    `/api/train?mode=${mode}&model_name=${encodeURIComponent(model_name)}`,
     { method: "POST" },
   );
 export const listModels = () => request<{ active: string | null; models: WorkerModel[] }>("/api/models");

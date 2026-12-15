@@ -2,6 +2,7 @@ import { Navigate, Route, Routes } from "react-router-dom";
 import { Shell } from "./components/Shell";
 import { CapturePage } from "./pages/CapturePage";
 import { ConnectPage } from "./pages/ConnectPage";
+import { ModelsPage } from "./pages/ModelsPage";
 import { MqttLogPage } from "./pages/MqttLogPage";
 import { InferencePage } from "./pages/InferencePage";
 import { SkuPage } from "./pages/SkuPage";
@@ -16,6 +17,7 @@ export default function App() {
         <Route path="/capture" element={<CapturePage />} />
         <Route path="/skus" element={<SkuPage />} />
         <Route path="/waves" element={<WavesPage />} />
+        <Route path="/models" element={<ModelsPage />} />
         <Route path="/inference" element={<InferencePage />} />
         <Route path="/connect" element={<ConnectPage />} />
         <Route path="/mqtt" element={<MqttLogPage />} />

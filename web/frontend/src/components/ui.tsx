@@ -1,3 +1,4 @@
+import { useEffect } from "react";
 import type { ButtonHTMLAttributes, InputHTMLAttributes, ReactNode, SelectHTMLAttributes } from "react";
 
 export function Field({
@@ -89,5 +90,40 @@ export function ModelStatus({ status }: { status: string }) {
       <span className="h-1.5 w-1.5 rounded-full" style={{ background: STATUS_COLOR[status] ?? STATUS_COLOR.untrained }} />
       {label}
     </span>
+  );
+}
+
+export function Dialog({
+  title,
+  children,
+  actions,
+  onClose,
+}: {
+  title: string;
+  children: ReactNode;
+  actions: ReactNode;
+  onClose: () => void;
+}) {
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-[rgba(10,10,11,0.72)] p-4" onMouseDown={onClose}>
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label={title}
+        className="panel flex w-full max-w-md flex-col gap-4 p-5"
+        onMouseDown={(event) => event.stopPropagation()}
+      >
+        <h2 className="font-medium">{title}</h2>
+        {children}
+        <div className="flex justify-end gap-2">{actions}</div>
+      </div>
+    </div>
   );
 }

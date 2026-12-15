@@ -26,6 +26,7 @@ from .catalog import (
     describe,
     import_weights,
     publish_trained,
+    read_classes,
 )
 
 DATA_DIR = Path(os.environ.get("DATA_DIR", Path(__file__).resolve().parent.parent / "data"))
@@ -160,7 +161,7 @@ def _log(job_id: str, line: str, progress: float, status: str) -> None:
         job["status"] = status
 
 
-def _train(job_id: str, raw: bytes, model_name: str) -> None:
+def _train(job_id: str, raw: bytes, model_name: str, base: Path | None, base_name: str | None, existing: str) -> None:
     work = DATA_DIR / "jobs" / job_id
     if work.exists():
         shutil.rmtree(work)
@@ -189,7 +190,22 @@ def _train(job_id: str, raw: bytes, model_name: str) -> None:
         yaml_path.write_text(
             f"path: {work.resolve()}\ntrain: images\nval: images\nnames:\n" + "".join(f"  {i}: {name}\n" for i, name in names.items())
         )
-        model = YOLO("yolov8n.pt")
+        if base is not None:
+            _log(job_id, f"Fine-tuning {base_name}", 0.05, "running")
+            before = read_classes(base)
+            if before is not None and sorted(before) != sorted(classes):
+                missing = sorted(set(before) - set(classes))
+                _log(
+                    job_id,
+                    "Dataset classes differ from the model's classes"
+                    + (f"; not in this dataset: {', '.join(missing)}" if missing else ""),
+                    0.05,
+                    "running",
+                )
+            model = YOLO(str(base))
+        else:
+            _log(job_id, "Training from scratch from yolov8n.pt", 0.05, "running")
+            model = YOLO("yolov8n.pt")
 
         def on_epoch(trainer) -> None:  # noqa: ANN001
             epoch = int(getattr(trainer, "epoch", 0)) + 1
@@ -218,30 +234,64 @@ def _train(job_id: str, raw: bytes, model_name: str) -> None:
             best = found[0] if found else best
         if best.is_file():
             try:
-                publish_trained(model_name, best)
+                backup = publish_trained(model_name, best, existing)
+                activate(model_name)
             except ModelGuard as exc:
                 _log(job_id, exc.detail, 1, "failed")
                 return
-            if active_name() == model_name:
-                _forget_model()
-            _log(job_id, f"weights {model_name}.pt", 1, "done")
+            _forget_model()
+            with _lock:
+                _jobs[job_id]["backup"] = backup
+            if backup:
+                _log(job_id, f"Backup of the previous version kept as {backup}", 1, "running")
+            _log(job_id, f"weights {model_name}.pt, now the active model", 1, "done")
         else:
             _log(job_id, "Training ended without best.pt", 1, "failed")
     except Exception as exc:  # noqa: BLE001
         _log(job_id, f"Training failed: {exc}", 1, "failed")
 
 
+def _train_job(job_id: str, raw: bytes, model_name: str, base: Path | None, base_name: str | None, existing: str) -> None:
+    try:
+        _train(job_id, raw, model_name, base, base_name, existing)
+    finally:
+        if base is not None:
+            base.unlink(missing_ok=True)
+
+
 @app.post("/train")
-async def train(dataset: UploadFile = File(...), model_name: str = Form("app-trained")) -> dict:
+async def train(
+    dataset: UploadFile = File(...),
+    model_name: str = Form("app-trained"),
+    base: str = Form("scratch"),
+    existing: str = Form("protect-imported"),
+) -> dict:
+    """Train a model.
+
+    base=scratch starts from yolov8n.pt; base=active continues from the active model's weights.
+    existing says what may happen when model_name already exists (see catalog.py). A finished
+    run is saved under model_name and becomes the active model.
+    """
     raw = await dataset.read()
     if not raw:
         raise HTTPException(400, "Dataset zip is empty")
+    if base not in ("scratch", "active"):
+        raise HTTPException(400, "base must be scratch or active")
     try:
-        target = assert_trainable(model_name)
+        target = assert_trainable(model_name, existing)
     except ModelGuard as exc:
         raise HTTPException(exc.status, exc.detail) from exc
+    base_path: Path | None = None
+    base_name: str | None = None
+    if base == "active":
+        base_path = active_file()
+        base_name = active_name()
+        if base_path is None or base_name is None:
+            raise HTTPException(409, "There is no active model to fine-tune. Train from scratch instead.")
     job_id = uuid4().hex[:8]
     with _lock:
+        if any(job["status"] in ("queued", "running") for job in _jobs.values()):
+            raise HTTPException(409, "A training run is already in progress")
         _jobs[job_id] = {
             "job_id": job_id,
             "status": "queued",
@@ -249,9 +299,18 @@ async def train(dataset: UploadFile = File(...), model_name: str = Form("app-tra
             "log": "",
             "classes": [],
             "model_name": target,
+            "base": base,
+            "base_model": base_name,
+            "backup": None,
         }
-    threading.Thread(target=_train, args=(job_id, raw, target), daemon=True).start()
-    return {"job_id": job_id, "status": "queued", "model_name": target}
+    # Fine-tuning reads the active weights from a private copy, so the run is unaffected by later changes.
+    if base_path is not None:
+        snapshot = DATA_DIR / "jobs" / f"{job_id}-base.pt"
+        snapshot.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(base_path, snapshot)
+        base_path = snapshot
+    threading.Thread(target=_train_job, args=(job_id, raw, target, base_path, base_name, existing), daemon=True).start()
+    return {"job_id": job_id, "status": "queued", "model_name": target, "base": base, "base_model": base_name}
 
 
 @app.get("/train/status")

@@ -106,6 +106,47 @@ def verify_web() -> None:
         train = client.post("/api/train")
         check("train needs frames", train.status_code == 400)
 
+        def plan_with(models: list[dict], active: str | None, query: str):
+            web._worker_models = lambda _settings: {"active": active, "models": models}
+            return client.get("/api/train/plan?" + query).json()
+
+        rows = [
+            {"name": "detector", "origin": "imported", "active": True},
+            {"name": "app-trained", "origin": "trained", "active": False},
+            {"name": "detector-bak-20261215-120000", "origin": "backup", "active": False},
+        ]
+        tune = plan_with(rows, "detector", "mode=finetune")
+        check(
+            "plan finetune",
+            tune["target"] == "detector"
+            and tune["blocked"] is None
+            and tune["will_backup"] is True
+            and tune["confirm"] == "This will train detector and add the new training to it. A backup of the current version will be kept.",
+            str(tune),
+        )
+        none = plan_with([], None, "mode=finetune")
+        check("plan finetune needs active", none["blocked"] and "no active model" in none["blocked"], str(none))
+        fresh = plan_with(rows, "detector", "mode=scratch")
+        check("plan scratch default name", fresh["target"] == "app-trained" and fresh["will_backup"] is True and "backup" in fresh["confirm"], str(fresh))
+        new = plan_with(rows, "detector", "mode=scratch&model_name=line-c")
+        check("plan scratch new name", new["target"] == "line-c" and new["will_backup"] is False and new["blocked"] is None, str(new))
+        clash = plan_with(rows, "detector", "mode=scratch&model_name=detector")
+        check("plan scratch over imported keeps a backup", clash["will_backup"] is True and clash["blocked"] is None, str(clash))
+        onbackup = plan_with(rows, "detector", "mode=scratch&model_name=detector-bak-20261215-120000")
+        check("plan refuses backup name", onbackup["blocked"] and "is a backup" in onbackup["blocked"], str(onbackup))
+        badname = plan_with(rows, "detector", "mode=scratch&model_name=bad name")
+        check("plan refuses bad name", badname["blocked"] is not None, str(badname))
+        backup_active = plan_with(rows, "detector-bak-20261215-120000", "mode=finetune")
+        check("plan finetune not in place on a backup", backup_active["blocked"] and "backup" in backup_active["blocked"], str(backup_active))
+        web.FINETUNE_SAVE = "new_model"
+        elsewhere = plan_with(rows, "detector", "mode=finetune")
+        check(
+            "plan finetune new model",
+            elsewhere["target"] == "detector-tuned" and elsewhere["target_editable"] is True and "detector will not change" in elsewhere["confirm"],
+            str(elsewhere),
+        )
+        web.FINETUNE_SAVE = "overwrite_backup"
+
         saved = client.put(
             "/api/inference",
             json={"inference_url": "http://10.20.21.15:8095", "inference_conf": 0.4, "inference_timeout_ms": 2500},
@@ -821,6 +862,113 @@ def verify_worker() -> None:
         )
         again = {row["name"]: row for row in client.get("/models").json()["models"]}
         check("detector remains imported", again["detector"]["origin"] == "imported" and again["detector"]["active"] is False)
+
+        verify_backups(client, data, dataset, detector, original)
+
+
+def verify_backups(client, data: Path, dataset: bytes, detector: Path, original: bytes) -> None:
+    """Fine-tune, overwrite and backup rules. Only the YOLO class is replaced, by a stand-in that writes a file."""
+    import types
+
+    models_dir = data / "models"
+    calls: list[dict] = []
+    behaviour = {"fail": False}
+
+    class StandIn:
+        def __init__(self, path: str) -> None:
+            self.path = path
+            self.names = {0: "UTM-MAIL-300"}
+            calls.append({"path": path, "bytes": Path(path).read_bytes() if Path(path).is_file() else None})
+
+        def add_callback(self, *_args) -> None:
+            return None
+
+        def train(self, project: str, name: str, **_kwargs) -> None:
+            if behaviour["fail"]:
+                raise RuntimeError("stand-in training failure")
+            weights = Path(project) / name / "weights"
+            weights.mkdir(parents=True, exist_ok=True)
+            (weights / "best.pt").write_bytes(b"fine-tuned-weights")
+
+    sys.modules["ultralytics"] = types.SimpleNamespace(YOLO=StandIn)
+    try:
+        def start(**fields):
+            return client.post("/train", files={"dataset": ("d.zip", dataset, "application/zip")}, data=fields)
+
+        def backups() -> list[Path]:
+            return sorted(models_dir.glob("detector-bak-*.pt"))
+
+        client.post("/models/active", json={"name": "detector"})
+        check("no backups yet", backups() == [])
+
+        refused = start(model_name="detector", base="active")
+        check("default policy still protects imported", refused.status_code == 409, refused.text)
+        check("bad base", start(model_name="x", base="sideways").status_code == 400)
+
+        # A failed run leaves detector.pt alone and makes no backup.
+        behaviour["fail"] = True
+        failed = start(model_name="detector", base="active", existing="backup")
+        check("finetune queued", failed.status_code == 200 and failed.json()["base_model"] == "detector", failed.text)
+        state = _wait_job(client, failed.json()["job_id"])
+        check("failed run", state["status"] == "failed", str(state))
+        check("failed run leaves detector", detector.read_bytes() == original and backups() == [])
+
+        # A successful fine-tune starts from detector.pt, replaces it, and keeps the old file as a backup.
+        behaviour["fail"] = False
+        calls.clear()
+        ok = start(model_name="detector", base="active", existing="backup")
+        state = _wait_job(client, ok.json()["job_id"])
+        check("finetune done", state["status"] == "done", str(state))
+        check("finetune started from the active weights", any(c["bytes"] == original and c["path"] != "yolov8n.pt" for c in calls), str(calls))
+        check("detector replaced", detector.read_bytes() == b"fine-tuned-weights")
+        kept = backups()
+        check("one backup kept", len(kept) == 1 and kept[0].read_bytes() == original and state["backup"] == kept[0].stem, str(kept))
+        listed = {row["name"]: row for row in client.get("/models").json()["models"]}
+        check(
+            "backup listed",
+            listed[kept[0].stem]["origin"] == "backup" and listed[kept[0].stem]["backup_of"] == "detector",
+            str(listed),
+        )
+        check("detector stays imported, marked trained", listed["detector"]["origin"] == "imported" and listed["detector"]["trained_at"])
+        check("result is active", listed["detector"]["active"] is True)
+
+        # A second fine-tune keeps a second backup; the first is untouched.
+        time.sleep(1.1)
+        again = start(model_name="detector", base="active", existing="backup")
+        _wait_job(client, again.json()["job_id"])
+        check("second backup", len(backups()) == 2 and kept[0].read_bytes() == original)
+
+        # From scratch starts from yolov8n.pt, saves under the chosen name and becomes active.
+        calls.clear()
+        fresh = start(model_name="scratch-one", base="scratch", existing="backup")
+        state = _wait_job(client, fresh.json()["job_id"])
+        check("scratch done", state["status"] == "done" and any(c["path"] == "yolov8n.pt" for c in calls), str(state))
+        health = client.get("/health").json()
+        check("scratch result active", health["model_name"] == "scratch-one")
+
+        # A name clash on a scratch run backs up the old file first.
+        time.sleep(1.1)
+        clash = start(model_name="scratch-one", base="scratch", existing="backup")
+        _wait_job(client, clash.json()["job_id"])
+        check("scratch clash backed up", len(list(models_dir.glob("scratch-one-bak-*.pt"))) == 1)
+
+        # Backups are never overwritten, and they can be restored by making them active.
+        refuse = start(model_name=kept[0].stem, base="scratch", existing="backup")
+        check("backup is not a target", refuse.status_code == 409 and "backup" in refuse.json()["detail"], refuse.text)
+        restored = client.post("/models/active", json={"name": kept[0].stem})
+        check("backup can be set active", restored.status_code == 200 and restored.json()["active"] is True)
+        check("backup still intact", kept[0].read_bytes() == original)
+
+        # Fine-tuning needs an active model.
+        (models_dir / "catalog.json").write_text(json.dumps({"active": "gone", "models": {}}))
+        for path in models_dir.glob("*.pt"):
+            path.rename(path.with_suffix(".hold"))
+        none = start(model_name="x", base="active")
+        check("finetune needs active", none.status_code == 409 and "no active model" in none.json()["detail"], none.text)
+        for path in models_dir.glob("*.hold"):
+            path.rename(path.with_suffix(".pt"))
+    finally:
+        sys.modules.pop("ultralytics", None)
 
 
 if __name__ == "__main__":

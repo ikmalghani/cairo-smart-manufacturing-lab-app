@@ -410,6 +410,20 @@ def _append_train_log(job_id: int, line: str, progress: float, status: str) -> N
         conn.commit()
 
 
+def _train_note(job_id: int, extra: dict) -> None:
+    """Keep the run's description (mode, base, target, backup) as JSON in train_jobs.message."""
+    with db._lock:
+        conn = db.get_conn()
+        row = conn.execute("SELECT message FROM train_jobs WHERE id = ?", (job_id,)).fetchone()
+        try:
+            note = json.loads(row["message"]) if row and row["message"] else {}
+        except ValueError:
+            note = {}
+        note.update(extra)
+        conn.execute("UPDATE train_jobs SET message = ? WHERE id = ?", (json.dumps(note), job_id))
+        conn.commit()
+
+
 def _worker_base(settings: dict) -> str:
     return str(settings.get("inference_url") or "").rstrip("/")
 
@@ -424,31 +438,87 @@ def _worker_detail(response: httpx.Response) -> str:
     return "Inference worker not found"
 
 
-def _guard_model_name(model_name: str, settings: dict) -> str:
-    name = (model_name or "").strip()
-    if name.lower().endswith(".pt"):
-        name = name[:-3]
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", name):
-        raise HTTPException(400, "Model name must use letters, numbers, hyphens, or underscores")
+# Where a fine-tuned model is saved. "overwrite_backup" saves it under the active model's own name after
+# keeping a backup of the old file. "new_model" saves it under a new name and leaves the active model alone.
+FINETUNE_SAVE = os.environ.get("FINETUNE_SAVE", "overwrite_backup")
+_MODEL_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
+
+
+def _worker_models(settings: dict) -> dict:
     base = _worker_base(settings)
     if not base:
         raise HTTPException(503, "Inference worker not found")
     try:
         response = httpx.get(base + "/models", timeout=4)
         response.raise_for_status()
-        payload = response.json()
+        return response.json()
     except Exception as exc:
         raise HTTPException(503, "Inference worker not found") from exc
-    for row in payload.get("models") or []:
-        if row.get("name") == name and row.get("origin") == "imported":
-            raise HTTPException(
-                409,
-                f"{name} is an imported model and will not be overwritten. Choose a different name.",
-            )
-    return name
 
 
-def _forward_train(job_id: int, settings: dict, blob: bytes, model_name: str) -> None:
+def _train_plan(mode: str, model_name: str, settings: dict) -> dict:
+    """Describe what a training run would do, without starting it. blocked is set when it must not start."""
+    if mode not in ("finetune", "scratch"):
+        raise HTTPException(400, "mode must be finetune or scratch")
+    payload = _worker_models(settings)
+    rows = {row.get("name"): row for row in payload.get("models") or []}
+    active = payload.get("active") if payload.get("active") in rows else None
+    overwrite = FINETUNE_SAVE != "new_model"
+    existing = "backup" if overwrite else "protect-imported"
+    name = (model_name or "").strip()
+    if name.lower().endswith(".pt"):
+        name = name[:-3]
+    blocked: str | None = None
+    editable = True
+    if mode == "finetune":
+        if not active:
+            blocked = "There is no active model to fine-tune. Train from scratch instead."
+        elif overwrite:
+            name, editable = active, False
+        elif not name:
+            name = f"{active}-tuned"
+    elif not name:
+        name = "app-trained"
+    row = rows.get(name)
+    if blocked is None and not _MODEL_NAME.fullmatch(name):
+        blocked = "Model name must use letters, numbers, hyphens, or underscores"
+    if blocked is None and row is not None:
+        if row.get("origin") == "backup":
+            blocked = f"{name} is a backup and will not be overwritten. Choose a different name."
+        elif row.get("origin") == "imported" and existing != "backup":
+            blocked = f"{name} is an imported model and will not be overwritten. Choose a different name."
+    will_backup = row is not None and blocked is None
+    if mode == "finetune" and active and overwrite:
+        if rows[active].get("origin") == "backup":
+            blocked = f"{active} is a backup, so it cannot be fine-tuned in place. Set the model it was taken from as active, or train from scratch."
+    if blocked and mode == "finetune" and not active:
+        confirm = blocked
+    elif mode == "finetune" and overwrite:
+        confirm = f"This will train {active} and add the new training to it. A backup of the current version will be kept."
+    elif mode == "finetune":
+        confirm = f"This will train {active} and save the result as {name}. {active} will not change."
+        if will_backup:
+            confirm += f" {name} already exists, so a backup of it will be kept."
+    else:
+        confirm = f"This will train a new model from yolov8n.pt and save it as {name}."
+        if will_backup:
+            confirm += f" {name} already exists. A backup of the current version will be kept, then it will be replaced."
+    return {
+        "mode": mode,
+        "active": active,
+        "target": name,
+        "target_editable": editable,
+        "target_exists": row is not None,
+        "will_backup": will_backup,
+        "existing": existing,
+        "blocked": blocked,
+        "confirm": confirm,
+        "becomes_active": True,
+    }
+
+
+def _forward_train(job_id: int, settings: dict, blob: bytes, plan: dict) -> None:
+    model_name = plan["target"]
     base = _worker_base(settings)
     url = base + "/train"
     status_url = base + "/train/status"
@@ -456,7 +526,11 @@ def _forward_train(job_id: int, settings: dict, blob: bytes, model_name: str) ->
         response = httpx.post(
             url,
             files={"dataset": ("dataset.zip", blob, "application/zip")},
-            data={"model_name": model_name},
+            data={
+                "model_name": model_name,
+                "base": "active" if plan["mode"] == "finetune" else "scratch",
+                "existing": plan["existing"],
+            },
             timeout=30,
         )
         if response.status_code == 409:
@@ -488,6 +562,8 @@ def _forward_train(job_id: int, settings: dict, blob: bytes, model_name: str) ->
                 conn.commit()
             if status in ("done", "failed"):
                 if status == "done":
+                    db.update_settings({"inference_model_name": model_name})
+                    _train_note(job_id, {"backup": body.get("backup")})
                     classes = body.get("classes") or []
                     if classes:
                         conn = db.get_conn()
@@ -1431,32 +1507,37 @@ async def import_model(file: UploadFile = File(...), name: str = Form("")) -> di
     return response.json()
 
 
+@app.get("/api/train/plan")
+def train_plan(mode: str = "finetune", model_name: str = "") -> dict:
+    return _train_plan(mode, model_name, db.get_settings())
+
+
 @app.post("/api/train")
-def train(model_name: str = "app-trained", sku_id: int | None = None) -> dict:
+def train(mode: str = "scratch", model_name: str = "", sku_id: int | None = None) -> dict:
     samples = _annotated_samples()
-    if sku_id is not None:
-        owned = [sample for sample in samples if sample["sku_id"] == sku_id]
-        if not owned and not samples:
-            raise HTTPException(400, "Annotate at least one frame before training")
     if not samples:
         raise HTTPException(400, "Annotate at least one frame before training")
     settings = db.get_settings()
-    target = _guard_model_name(model_name, settings)
+    plan = _train_plan(mode, model_name, settings)
+    if plan["blocked"]:
+        raise HTTPException(409, plan["blocked"])
+    target = plan["target"]
     classes = sorted({sample["sku"] for sample in samples})
     conn = db.get_conn()
     conn.execute(
         "UPDATE skus SET model_status = 'training', updated_at = ? WHERE sku IN ({})".format(",".join("?" * len(classes))),
         (iso_now(), *classes),
     )
+    note = {"mode": mode, "base": plan["active"] if mode == "finetune" else "yolov8n.pt", "model_name": target}
     cur = conn.execute(
-        "INSERT INTO train_jobs (status, progress, log, message, started_at) VALUES ('running', 0, '', '', ?)",
-        (iso_now(),),
+        "INSERT INTO train_jobs (status, progress, log, message, started_at) VALUES ('running', 0, '', ?, ?)",
+        (json.dumps(note), iso_now()),
     )
     job_id = int(cur.lastrowid)
     conn.commit()
     blob, classes = _build_dataset_zip(samples)
-    threading.Thread(target=_forward_train, args=(job_id, settings, blob, target), daemon=True).start()
-    return {"ok": True, "job_id": job_id, "classes": classes, "images": len(samples), "model_name": target}
+    threading.Thread(target=_forward_train, args=(job_id, settings, blob, plan), daemon=True).start()
+    return {"ok": True, "job_id": job_id, "classes": classes, "images": len(samples), "model_name": target, **note}
 
 
 @app.get("/api/train/status")
@@ -1465,7 +1546,13 @@ def train_status() -> dict:
     row = conn.execute("SELECT * FROM train_jobs ORDER BY id DESC LIMIT 1").fetchone()
     if row is None:
         return {"status": "idle", "progress": 0, "log": ""}
-    return dict(row)
+    out = dict(row)
+    try:
+        note = json.loads(out.get("message") or "{}")
+    except ValueError:
+        note = {}
+    out.update({key: note.get(key) for key in ("mode", "base", "model_name", "backup")})
+    return out
 
 
 @app.get("/api/responder/trials")
