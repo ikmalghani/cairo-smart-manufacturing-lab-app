@@ -211,7 +211,7 @@ export function WavesPage() {
             <p className="text-[13px] text-secondary">No products have an ASM SKU code yet. Add one on the SKU database page.</p>
           ) : null}
           {draft.orders.map((order, orderIndex) => (
-            <div key={`${order.orderNo}-${orderIndex}`} className="flex flex-col gap-3 rounded-[12px] border border-[rgba(237,237,237,0.08)] p-3">
+            <div key={orderIndex} className="flex flex-col gap-3 rounded-[12px] border border-[rgba(237,237,237,0.08)] p-3">
               <div className="grid gap-3 md:grid-cols-2">
                 <Field label="Order number">
                   <TextInput className="num" value={order.orderNo} onChange={(event) => updateOrder(orderIndex, { orderNo: event.target.value })} />
