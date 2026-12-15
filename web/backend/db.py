@@ -38,6 +38,9 @@ DEFAULTS: dict[str, object] = {
     "mqtt_log_client_suffix": "",
     "wave_client_suffix": "",
     "wave_warehouse_id": "WH01",
+    "wms_base_url": "http://10.20.21.15:5000",
+    "wms_username": "",
+    "wms_password": "",
 }
 
 _lock = threading.RLock()
@@ -162,6 +165,8 @@ def init(conn: sqlite3.Connection) -> None:
     )
     _add_column(conn, "skus", "asm_sku", "TEXT NOT NULL DEFAULT ''")
     _add_column(conn, "skus", "asm_description", "TEXT NOT NULL DEFAULT ''")
+    _add_column(conn, "skus", "wms_entity_id", "INTEGER")
+    _add_column(conn, "skus", "wms_created_at", "TEXT")
     _drop_synthetic_column(conn, "telemetry")
     _drop_synthetic_column(conn, "trials")
     conn.execute(
@@ -217,6 +222,7 @@ def public_settings(settings: dict | None = None) -> dict:
     src = dict(settings or get_settings())
     password = src.pop("mqtt_password", "")
     token = src.pop("pi_token", "")
+    src["wms_password_set"] = bool(src.pop("wms_password", ""))
     src["mqtt_password_set"] = bool(password)
     src["pi_token_set"] = bool(token)
     return src

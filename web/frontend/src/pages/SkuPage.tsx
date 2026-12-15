@@ -13,6 +13,7 @@ import {
   syncSkus,
   updateSku,
 } from "../api";
+import { CreateInWmsDialog, WmsBadges } from "../components/CreateInWmsDialog";
 import type { OutletContext } from "../components/Shell";
 import { Button, Field, ModelStatus, Notice, SelectInput, TextInput } from "../components/ui";
 import type { Sku, WmsMatchPreview } from "../types";
@@ -56,6 +57,7 @@ export function SkuPage() {
   const [syncText, setSyncText] = useState("");
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [wmsFor, setWmsFor] = useState<Sku | null>(null);
   const [matchOpen, setMatchOpen] = useState(false);
   const [match, setMatch] = useState<WmsMatchPreview | null>(null);
   const [matchBusy, setMatchBusy] = useState(false);
@@ -365,7 +367,7 @@ export function SkuPage() {
         <table className="w-full border-collapse text-left">
           <thead className="sticky top-0 bg-card text-secondary">
             <tr className="border-b border-[rgba(237,237,237,0.08)]">
-              {["SKU", "Product name", "Barcode", "ASM SKU", "UOM", "Samples", "Model status", ""].map((heading) => (
+              {["SKU", "Product name", "Barcode", "ASM SKU", "UOM", "Samples", "Model status", "WMS", ""].map((heading) => (
                 <th key={heading || "actions"} className="px-4 py-3 font-medium">
                   {heading}
                 </th>
@@ -375,7 +377,7 @@ export function SkuPage() {
           <tbody>
             {rows.length === 0 ? (
               <tr>
-                <td colSpan={8} className="px-4 py-8 text-secondary">
+                <td colSpan={9} className="px-4 py-8 text-secondary">
                   {query ? "No products match this search" : "No products yet"}
                 </td>
               </tr>
@@ -391,6 +393,15 @@ export function SkuPage() {
                 <td className="px-4 py-3">
                   <ModelStatus status={row.model_status} />
                 </td>
+                <td className="px-4 py-3">
+                  {row.wms_entity_id ? (
+                    <WmsBadges sku={row} />
+                  ) : (
+                    <button type="button" className="press text-[13px] text-secondary hover:text-ink" onClick={() => setWmsFor(row)}>
+                      Create in WMS
+                    </button>
+                  )}
+                </td>
                 <td className="px-4 py-3 text-right">
                   <button type="button" className="press text-secondary hover:text-ink" onClick={() => openEdit(row)}>
                     Edit
@@ -401,6 +412,17 @@ export function SkuPage() {
           </tbody>
         </table>
       </div>
+      {wmsFor ? (
+        <CreateInWmsDialog
+          sku={wmsFor}
+          onClose={() => setWmsFor(null)}
+          onCreated={(saved, entityId) => {
+            setWmsFor(null);
+            reload().catch(() => undefined);
+            setNotice(saved.sku + " is in the WMS (#" + entityId + "). The ASM receives it at the next WMS sync, about every 30 minutes.");
+          }}
+        />
+      ) : null}
       {syncText ? (
         <pre className="num max-h-48 overflow-auto rounded-[12px] border border-[rgba(237,237,237,0.08)] bg-card p-4 text-[12px] text-secondary">
           {syncText}

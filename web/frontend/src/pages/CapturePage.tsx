@@ -3,6 +3,7 @@ import { useEffect, useState } from "react";
 import { useOutletContext } from "react-router-dom";
 import { ApiError, captureFrame, createSku, deleteSample, listModels, listSamples, listSkus } from "../api";
 import { AnnotationEditor } from "../components/AnnotationEditor";
+import { CreateInWmsDialog, WmsBadges } from "../components/CreateInWmsDialog";
 import type { OutletContext } from "../components/Shell";
 import { TrainPanel } from "../components/TrainPanel";
 import { Button, Field, Notice, SelectInput, TextInput } from "../components/ui";
@@ -23,6 +24,7 @@ export function CapturePage() {
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [wmsOpen, setWmsOpen] = useState(false);
   const { status } = useOutletContext<OutletContext>();
 
   async function loadSkus(prefer?: number) {
@@ -121,6 +123,15 @@ export function CapturePage() {
             ))}
           </SelectInput>
         </Field>
+        {skuId != null && skus.find((item) => item.id === skuId) ? (
+          skus.find((item) => item.id === skuId)?.wms_entity_id ? (
+            <WmsBadges sku={skus.find((item) => item.id === skuId)!} />
+          ) : (
+            <Button type="button" tone="quiet" onClick={() => setWmsOpen(true)}>
+              Create in WMS
+            </Button>
+          )
+        ) : null}
         <div className="h-px bg-[rgba(237,237,237,0.08)]" />
         <h2 className="font-medium">New SKU</h2>
         <Field label="SKU">
@@ -144,6 +155,17 @@ export function CapturePage() {
         </Button>
         {message ? <Notice tone="ok">{message}</Notice> : null}
         {error ? <Notice tone="err">{error}</Notice> : null}
+        {wmsOpen && skus.find((item) => item.id === skuId) ? (
+          <CreateInWmsDialog
+            sku={skus.find((item) => item.id === skuId)!}
+            onClose={() => setWmsOpen(false)}
+            onCreated={(saved, entityId) => {
+              setWmsOpen(false);
+              loadSkus(saved.id).catch(() => undefined);
+              setMessage(saved.sku + " is in the WMS (#" + entityId + "). The ASM receives it at the next WMS sync, about every 30 minutes.");
+            }}
+          />
+        ) : null}
       </section>
 
       <div className="flex min-w-0 flex-col gap-4">

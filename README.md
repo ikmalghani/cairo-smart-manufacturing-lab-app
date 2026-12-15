@@ -126,6 +126,10 @@ The predicted label must equal the SKU string before the responder will ack a ba
 
 `asm_sku` is the WMS/ASM code used only by the Waves page (for example `140140`). It is not sent to the Pi and it is not part of master sync. Leaving it out of an import does not clear a code you already saved.
 
+### Create in WMS
+
+A product added here can also be created in the WMS web app, so the normal master barcode sync (about every 30 minutes) delivers it to the ASM. Enter the WMS address, username and password under Connect, WMS web login, and press Test WMS login. The password stays on the station and is never returned by the API. Then press Create in WMS on a SKU database row or on Capture and train. The dialog shows the code, description and category, and checks the latest WMS barcode list in the MQTT log first: a barcode or SKU that is already there is refused, and with no list logged it warns that duplicates could not be checked. Nothing is published to MQTT. The row then shows In WMS (#id), and In ASM list once a later master list holds its barcode.
+
 ## Waves
 
 **Waves** sends one order wave straight to the ASM. Press **Send** and confirm. That confirmation is the only time the console publishes anything. The message is JSON at QoS 1 on `WMS/asm/wave/download`:

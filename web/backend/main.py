@@ -24,6 +24,7 @@ from pydantic import BaseModel, Field
 import db
 import mqtt_log
 import waves
+import wms_client
 import wms_match
 from configsync import compare_push
 
@@ -71,6 +72,26 @@ class SettingsPatch(BaseModel):
     inference_model_name: str | None = None
     inference_conf: float | None = None
     inference_timeout_ms: int | None = None
+    wms_base_url: str | None = None
+    wms_username: str | None = None
+    wms_password: str | None = None
+    clear_wms_password: bool = False
+
+
+class WmsTestIn(BaseModel):
+    wms_base_url: str | None = None
+    wms_username: str | None = None
+    wms_password: str | None = None
+
+
+class WmsCreateIn(BaseModel):
+    wms_sku: str | None = None
+    material_number: str | None = None
+    description: str | None = None
+    category_id: str = "1"
+    uom: str | None = None
+    uom_id: int | None = None
+    barcode: str | None = None
 
 
 class SkuIn(BaseModel):
@@ -1010,6 +1031,15 @@ def write_settings(body: SettingsPatch) -> dict:
     patch = body.model_dump(exclude_none=True)
     patch.pop("clear_pi_token", None)
     patch.pop("clear_mqtt_password", None)
+    patch.pop("clear_wms_password", None)
+    if body.wms_password == "":
+        patch.pop("wms_password", None)
+    if body.clear_wms_password:
+        patch["wms_password"] = ""
+    if "wms_base_url" in patch:
+        patch["wms_base_url"] = str(patch["wms_base_url"]).strip().rstrip("/")
+    if "wms_username" in patch:
+        patch["wms_username"] = str(patch["wms_username"]).strip()
     if body.pi_token == "":
         patch.pop("pi_token", None)
     if body.mqtt_password == "":
@@ -1191,7 +1221,138 @@ def detections() -> dict:
 
 @app.get("/api/skus")
 def list_skus(q: str | None = None) -> dict:
-    return {"skus": _sku_rows(q)}
+    rows = _sku_rows(q)
+    try:
+        _source, entries = wms_match.latest_master()
+        logged = {entry["barcode"] for entry in entries}
+        master_logged = True
+    except wms_match.NoMasterList:
+        logged, master_logged = set(), False
+    for row in rows:
+        row["in_asm_list"] = row["barcode"] in logged
+    return {"skus": rows, "master_logged": master_logged}
+
+
+def _wms_fail(exc: wms_client.WmsError) -> HTTPException:
+    return HTTPException(exc.status if exc.status in (400, 401, 503) else 502, exc.message)
+
+
+def _wms_plan(sku_id: int, body: WmsCreateIn) -> dict:
+    """What Create in WMS would send, and whether it may. Reads only the local database."""
+    conn = db.get_conn()
+    row = conn.execute("SELECT * FROM skus WHERE id = ?", (sku_id,)).fetchone()
+    if row is None:
+        raise HTTPException(404, "SKU was not found")
+    code = (body.wms_sku or row["asm_sku"] or "").strip()
+    material_number = (body.material_number or code).strip()
+    description = (body.description or row["asm_description"] or row["name"] or "").strip()
+    barcode = (body.barcode or row["barcode"] or "").strip()
+    uom = (body.uom or row["uom"] or "EA").strip().upper()
+    uom_id = body.uom_id if body.uom_id else wms_client.UOM_IDS.get(uom)
+    category = (body.category_id or "1").strip() or "1"
+    blockers: list[str] = []
+    warnings: list[str] = []
+    if row["wms_entity_id"]:
+        blockers.append(f"{row['sku']} was already created in the WMS (#{row['wms_entity_id']})")
+    if not code:
+        blockers.append("A WMS SKU code is required")
+    if not material_number:
+        blockers.append("A material number is required")
+    if not barcode:
+        blockers.append("A barcode is required")
+    if not description:
+        blockers.append("A description is required")
+    if not category.isdigit():
+        blockers.append("The category id must be a number")
+    if uom_id is None:
+        blockers.append(f"The WMS unit id for {uom} is not known. Enter it, or use EA")
+    master: dict = {"checked": False}
+    try:
+        source, entries = wms_match.latest_master()
+        master = {"checked": True, "received_at": source["received_at"], "count": source["count"]}
+        if barcode and any(entry["barcode"] == barcode for entry in entries):
+            blockers.append(f"The barcode {barcode} is already in the WMS barcode list")
+        if code and any(entry["asm_sku"] == code for entry in entries):
+            blockers.append(f"The SKU {code} is already in the WMS barcode list")
+    except wms_match.NoMasterList:
+        warnings.append("No WMS barcode list is in the MQTT log, so duplicates could not be checked")
+    fields = {
+        "wms_sku": code,
+        "material_number": material_number,
+        "description": description,
+        "category_id": category,
+        "uom": uom,
+        "uom_id": uom_id,
+        "barcode": barcode,
+    }
+    payload = (
+        wms_client.material_body(
+            material_number=material_number,
+            description=description,
+            category_id=category,
+            uom_code=uom,
+            uom_id=int(uom_id),
+            barcode=barcode,
+            sku_code=code,
+        )
+        if uom_id is not None
+        else None
+    )
+    return {
+        "fields": fields,
+        "body": payload,
+        "master": master,
+        "warnings": warnings,
+        "blockers": blockers,
+        "blocked": blockers[0] if blockers else None,
+        "note": "The ASM receives it at the next WMS sync, about every 30 minutes.",
+    }
+
+
+@app.post("/api/skus/{sku_id}/create-in-wms/preview")
+def preview_create_in_wms(sku_id: int, body: WmsCreateIn | None = None) -> dict:
+    return _wms_plan(sku_id, body or WmsCreateIn())
+
+
+@app.post("/api/skus/{sku_id}/create-in-wms")
+def create_in_wms(sku_id: int, body: WmsCreateIn | None = None) -> dict:
+    plan = _wms_plan(sku_id, body or WmsCreateIn())
+    if plan["blocked"]:
+        raise HTTPException(409, plan["blocked"])
+    settings = db.get_settings()
+    try:
+        data = wms_client.session_for(settings).call(wms_client.CREATE_PATH, plan["body"])
+    except wms_client.WmsError as exc:
+        raise _wms_fail(exc) from exc
+    entity = data.get("EntityId")
+    if not isinstance(entity, int) or isinstance(entity, bool):
+        raise HTTPException(502, "The WMS did not return an EntityId, so the product may not have been created")
+    fields = plan["fields"]
+    conn = db.get_conn()
+    conn.execute(
+        """
+        UPDATE skus SET asm_sku = ?, uom = ?, asm_description = ?, wms_entity_id = ?, wms_created_at = ?, updated_at = ?
+        WHERE id = ?
+        """,
+        (fields["wms_sku"], fields["uom"], fields["description"], entity, iso_now(), iso_now(), sku_id),
+    )
+    conn.commit()
+    row = conn.execute(
+        "SELECT s.*, (SELECT COUNT(*) FROM samples m WHERE m.sku_id = s.id) AS samples FROM skus s WHERE s.id = ?", (sku_id,)
+    ).fetchone()
+    return {"ok": True, "entity_id": entity, "sku": dict(row), "warnings": plan["warnings"], "note": plan["note"]}
+
+
+@app.post("/api/wms/test")
+def test_wms(body: WmsTestIn | None = None) -> dict:
+    """Sign in to the WMS with the form values, falling back to the saved ones. Never returns the password."""
+    stored = db.get_settings()
+    given = body or WmsTestIn()
+    return wms_client.test_login(
+        given.wms_base_url if given.wms_base_url is not None else stored["wms_base_url"],
+        given.wms_username if given.wms_username is not None else stored["wms_username"],
+        given.wms_password if given.wms_password else stored["wms_password"],
+    )
 
 
 @app.post("/api/skus")

@@ -53,6 +53,9 @@ export type Settings = {
   mqtt_port: number;
   mqtt_username: string;
   mqtt_password_set: boolean;
+  wms_base_url: string;
+  wms_username: string;
+  wms_password_set: boolean;
   identify_delay: number;
   topic_identify: string;
   topic_ack: string;
@@ -76,7 +79,40 @@ export type Sku = {
   asm_description: string;
   model_status: string;
   samples: number;
+  wms_entity_id?: number | null;
+  wms_created_at?: string | null;
+  in_asm_list?: boolean;
 };
+
+export type WmsFields = {
+  wms_sku: string;
+  material_number: string;
+  description: string;
+  category_id: string;
+  uom: string;
+  uom_id: number | null;
+  barcode: string;
+};
+
+export type WmsPlan = {
+  fields: WmsFields;
+  body: unknown;
+  master: { checked: boolean; received_at?: string; count?: number };
+  warnings: string[];
+  blockers: string[];
+  blocked: string | null;
+  note: string;
+};
+
+export type WmsCreated = {
+  ok: boolean;
+  entity_id: number;
+  sku: Sku;
+  warnings: string[];
+  note: string;
+};
+
+export type WmsTest = { ok: boolean; detail: string };
 
 export type WaveLine = {
   sku_id: number;

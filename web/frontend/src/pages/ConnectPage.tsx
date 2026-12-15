@@ -1,9 +1,9 @@
 import { useEffect, useState } from "react";
 import { useOutletContext } from "react-router-dom";
-import { getSettings, pushConfig, saveSettings, testBroker, testPi } from "../api";
+import { getSettings, pushConfig, saveSettings, testBroker, testPi, testWms } from "../api";
 import type { OutletContext } from "../components/Shell";
 import { Button, Field, Notice, TextInput } from "../components/ui";
-import type { BrokerTest, PiTest, Settings } from "../types";
+import type { BrokerTest, PiTest, Settings, WmsTest } from "../types";
 
 type Form = {
   pi_host: string;
@@ -15,6 +15,10 @@ type Form = {
   mqtt_username: string;
   mqtt_password: string;
   mqtt_password_set: boolean;
+  wms_base_url: string;
+  wms_username: string;
+  wms_password: string;
+  wms_password_set: boolean;
   identify_delay: string;
   topic_identify: string;
   topic_ack: string;
@@ -35,6 +39,10 @@ function fromSettings(settings: Settings): Form {
     mqtt_username: settings.mqtt_username,
     mqtt_password: "",
     mqtt_password_set: settings.mqtt_password_set,
+    wms_base_url: settings.wms_base_url,
+    wms_username: settings.wms_username,
+    wms_password: "",
+    wms_password_set: settings.wms_password_set,
     identify_delay: String(settings.identify_delay),
     topic_identify: settings.topic_identify,
     topic_ack: settings.topic_ack,
@@ -50,6 +58,7 @@ export function ConnectPage() {
   const [form, setForm] = useState<Form | null>(null);
   const [piResult, setPiResult] = useState<PiTest | null>(null);
   const [brokerResult, setBrokerResult] = useState<BrokerTest | null>(null);
+  const [wmsResult, setWmsResult] = useState<WmsTest | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -90,11 +99,27 @@ export function ConnectPage() {
     };
   }
 
+  function wmsBody() {
+    return { wms_base_url: form!.wms_base_url, wms_username: form!.wms_username, wms_password: form!.wms_password };
+  }
+
+  async function onTestWms() {
+    setBusy(true);
+    setError(null);
+    try {
+      setWmsResult(await testWms(wmsBody()));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "WMS test failed");
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function onSave() {
     setBusy(true);
     setError(null);
     try {
-      const saved = await saveSettings(connectBody());
+      const saved = await saveSettings({ ...connectBody(), ...wmsBody() });
       setForm(fromSettings(saved));
       setNotice("Connection settings saved");
     } catch (err) {
@@ -302,6 +327,45 @@ export function ConnectPage() {
             </Button>
           </div>
           {brokerResult ? <Notice tone={brokerResult.ok ? "ok" : "err"}>{brokerResult.detail}</Notice> : null}
+        </section>
+
+        <section className="panel flex flex-col gap-4 p-5">
+          <div>
+            <h2 className="font-medium">WMS web login</h2>
+            <p className="mt-2 text-secondary">
+              Used by Create in WMS to add products. The password is stored on this station and is never shown again or written into the source tree.
+            </p>
+          </div>
+          <Field label="WMS address">
+            <TextInput className="num" value={form.wms_base_url} onChange={(event) => patch({ wms_base_url: event.target.value })} />
+          </Field>
+          <Field label="Username">
+            <TextInput className="num" autoComplete="off" value={form.wms_username} onChange={(event) => patch({ wms_username: event.target.value })} />
+          </Field>
+          <Field label="Password" hint={form.wms_password_set ? "A password is saved. Leave blank to keep it" : "Entered here, not stored in source"}>
+            <TextInput
+              type="password"
+              autoComplete="new-password"
+              value={form.wms_password}
+              placeholder={form.wms_password_set ? "Saved on this station" : ""}
+              onChange={(event) => patch({ wms_password: event.target.value })}
+            />
+          </Field>
+          {form.wms_password_set ? (
+            <button
+              type="button"
+              className="press self-start text-[13px] text-secondary hover:text-ink"
+              onClick={() => saveSettings({ clear_wms_password: true }).then((saved) => setForm(fromSettings(saved)))}
+            >
+              Clear saved password
+            </button>
+          ) : null}
+          <div className="flex flex-wrap gap-2">
+            <Button type="button" tone="quiet" onClick={onTestWms} disabled={busy}>
+              Test WMS login
+            </Button>
+          </div>
+          {wmsResult ? <Notice tone={wmsResult.ok ? "ok" : "err"}>{wmsResult.detail}</Notice> : null}
         </section>
       </div>
       <div className="flex flex-wrap items-center gap-4">

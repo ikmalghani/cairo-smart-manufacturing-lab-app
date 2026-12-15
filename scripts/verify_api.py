@@ -622,6 +622,201 @@ def verify_web() -> None:
         match_src = (ROOT / "web" / "backend" / "wms_match.py").read_text()
         check("wms match local only", "publish(" not in match_src and "import mqtt" not in match_src and "httpx" not in match_src and "paho" not in match_src)
 
+        verify_wms(client, web, waves)
+
+
+def verify_wms(client, web, waves) -> None:
+    """Create in WMS against a fake WMS web server that runs only inside this test."""
+    import http.server
+    import secrets
+
+    state = {"sessions": set(), "created": [], "logins": 0, "creates": 0, "unauth": "401", "mqtt_before": len(waves.sender.published)}
+    good = {"user": "admin", "password": "s3cret-pw"}
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *_args) -> None:
+            return None
+
+        def _cookies(self) -> dict:
+            jar = {}
+            for part in (self.headers.get("Cookie") or "").split(";"):
+                if "=" in part:
+                    key, value = part.strip().split("=", 1)
+                    jar[key] = value
+            return jar
+
+        def _send(self, status: int, body, cookies=(), headers=()) -> None:
+            raw = json.dumps(body).encode() if not isinstance(body, bytes) else body
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json" if not isinstance(body, bytes) else "text/html")
+            self.send_header("Content-Length", str(len(raw)))
+            for cookie in cookies:
+                self.send_header("Set-Cookie", cookie)
+            for key, value in headers:
+                self.send_header(key, value)
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self) -> None:
+            if self.path.startswith("/Account/Login"):
+                self._send(200, b"<html>login</html>", cookies=[f"CSRF-TOKEN={secrets.token_hex(8)}; path=/; samesite=lax"])
+            else:
+                self._send(404, {"Error": {"Code": "NotFound", "Message": "Not found"}})
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length") or 0)
+            body = json.loads(self.rfile.read(length) or b"{}")
+            jar = self._cookies()
+            csrf_ok = bool(jar.get("CSRF-TOKEN")) and self.headers.get("X-CSRF-TOKEN") == jar.get("CSRF-TOKEN") and self.headers.get("X-Requested-With") == "XMLHttpRequest"
+            if self.path == "/Account/Login":
+                state["logins"] += 1
+                if not csrf_ok:
+                    return self._send(400, {"Error": {"Code": "AntiForgery", "Message": "Invalid CSRF token"}})
+                if body.get("Username") != good["user"] or body.get("Password") != good["password"]:
+                    return self._send(400, {"Error": {"Code": "InvalidCredentials", "Message": "Invalid username or password"}})
+                sid = secrets.token_hex(12)
+                state["sessions"].add(sid)
+                return self._send(200, {}, cookies=[f".AspNetAuth={sid}; path=/; samesite=lax; httponly"])
+            if self.path == "/Services/Material/MasterRecord/Create":
+                state["creates"] += 1
+                if jar.get(".AspNetAuth") not in state["sessions"]:
+                    if state["unauth"] == "redirect":
+                        return self._send(302, b"", headers=[("Location", "/Account/Login?ReturnUrl=%2F")])
+                    return self._send(401, {"Error": {"Code": "NotLoggedIn", "Message": "Not signed in"}})
+                if not csrf_ok or self.headers.get("Accept") != "application/json":
+                    return self._send(400, {"Error": {"Code": "AntiForgery", "Message": "Invalid CSRF token"}})
+                entity = body["Entity"]
+                if entity["MaterialNumber"] == "DUPLICATE":
+                    return self._send(400, {"Error": {"Code": "ValidationError", "Message": "Material number already exists"}})
+                state["created"].append(body)
+                return self._send(200, {"EntityId": 17 + len(state["created"])})
+            return self._send(404, {"Error": {"Code": "NotFound", "Message": "Not found"}})
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+    conn = web.db.get_conn()
+    conn.execute("DELETE FROM mqtt_log WHERE topic = 'WMS/asm/master/barcode'")
+    conn.commit()
+    try:
+        saved = client.put("/api/settings", json={"wms_base_url": base, "wms_username": "admin", "wms_password": good["password"]})
+        check(
+            "wms settings saved without the password",
+            saved.status_code == 200
+            and saved.json()["wms_password_set"] is True
+            and "wms_password" not in saved.json()
+            and good["password"] not in saved.text
+            and good["password"] not in client.get("/api/settings").text,
+            saved.text,
+        )
+        check("wms settings keep password on blank", client.put("/api/settings", json={"wms_password": ""}).json()["wms_password_set"] is True)
+
+        bad = client.post("/api/wms/test", json={"wms_password": "wrong"})
+        check("wms test login refused", bad.status_code == 200 and bad.json()["ok"] is False and "Invalid username or password" in bad.json()["detail"] and "wrong" not in bad.text, bad.text)
+        ok = client.post("/api/wms/test", json={})
+        check("wms test login", ok.json()["ok"] is True and "admin" in ok.json()["detail"] and good["password"] not in ok.text, ok.text)
+
+        made = client.post("/api/skus", json={"sku": "UTM-WMS-1", "name": "Kotak biscuit", "barcode": "9551000990011", "uom": "EA"})
+        sku_id = made.json()["id"]
+
+        blank = client.post(f"/api/skus/{sku_id}/create-in-wms/preview", json={})
+        check("preview needs a WMS code", blank.json()["blocked"] == "A WMS SKU code is required", blank.text)
+        preview = client.post(f"/api/skus/{sku_id}/create-in-wms/preview", json={"wms_sku": "140999", "description": "Kotak 100g"})
+        entity = preview.json()["body"]["Entity"]
+        check(
+            "preview body",
+            preview.json()["blocked"] is None
+            and entity["MaterialNumber"] == "140999"
+            and entity["MaterialDescription"] == "Kotak 100g"
+            and entity["MaterialTypeId"] == "1"
+            and entity["MaterialSku"][0]["Sku"] == "140999"
+            and entity["MaterialSku"][0]["UomId"] == 1
+            and entity["MaterialSku"][0]["UomCode"] == "EA"
+            and entity["MaterialSku"][0]["MaterialBarcode"] == [{"Barcode": "9551000990011", "Description": ""}],
+            preview.text,
+        )
+        check("preview warns when unchecked", preview.json()["master"]["checked"] is False and preview.json()["warnings"], preview.text)
+        check("preview sends nothing", state["creates"] == 0 and state["logins"] == 2)
+        odd = client.post(f"/api/skus/{sku_id}/create-in-wms/preview", json={"wms_sku": "1", "uom": "CTN"})
+        check("unknown unit is blocked", odd.json()["blocked"] and "CTN" in odd.json()["blocked"], odd.text)
+
+        # Duplicates in the logged WMS barcode list are refused before anything is sent.
+        master = {"id": "m1", "barcodes": [{"sku": "140001", "barcode": "9551000990011", "uom": "EA"}, {"sku": "140777", "barcode": "9550000000777", "uom": "EA"}]}
+        conn.execute(
+            "INSERT INTO mqtt_log (received_at, topic, qos, retain, payload_size, payload_text, payload_base64, truncated) VALUES (?, 'WMS/asm/master/barcode', 0, 0, 10, ?, 0, 0)",
+            (web.iso_now(), json.dumps(master)),
+        )
+        conn.commit()
+        dup_barcode = client.post(f"/api/skus/{sku_id}/create-in-wms", json={"wms_sku": "140999"})
+        check("duplicate barcode refused", dup_barcode.status_code == 409 and "already in the WMS barcode list" in dup_barcode.json()["detail"], dup_barcode.text)
+        dup_sku = client.post(f"/api/skus/{sku_id}/create-in-wms", json={"wms_sku": "140777", "barcode": "9559999999999"})
+        check("duplicate SKU refused", dup_sku.status_code == 409 and "140777" in dup_sku.json()["detail"], dup_sku.text)
+        check("nothing sent for duplicates", state["creates"] == 0)
+        checked = client.post(f"/api/skus/{sku_id}/create-in-wms/preview", json={"wms_sku": "140999", "barcode": "9558888888888"}).json()
+        check("preview checked against the list", checked["master"]["checked"] is True and checked["master"]["count"] == 2 and checked["blocked"] is None, str(checked))
+
+        # An error from the WMS is shown as its own message.
+        refused = client.post(f"/api/skus/{sku_id}/create-in-wms", json={"wms_sku": "DUPLICATE", "barcode": "9558888888888"})
+        check("wms error surfaced", refused.status_code == 502 and "Material number already exists" in refused.json()["detail"], refused.text)
+        check("failed create stores nothing", client.get("/api/skus").json()["skus"][0].get("wms_entity_id") is None or all(r.get("wms_entity_id") is None for r in client.get("/api/skus").json()["skus"] if r["id"] == sku_id))
+
+        created = client.post(f"/api/skus/{sku_id}/create-in-wms", json={"wms_sku": "140999", "description": "Kotak 100g", "barcode": "9558888888888"})
+        check("created in wms", created.status_code == 200 and created.json()["entity_id"] == 18 and created.json()["sku"]["wms_entity_id"] == 18, created.text)
+        sent = state["created"][0]["Entity"]
+        check("created body reached the wms", sent["MaterialNumber"] == "140999" and sent["MaterialSku"][0]["MaterialBarcode"][0]["Barcode"] == "9558888888888")
+        conn.execute("DELETE FROM mqtt_log WHERE topic = 'WMS/asm/master/barcode'")
+        conn.commit()
+        row = next(r for r in client.get("/api/skus").json()["skus"] if r["id"] == sku_id)
+        check(
+            "sku row updated",
+            row["wms_entity_id"] == 18 and row["wms_created_at"] and row["asm_sku"] == "140999" and row["asm_description"] == "Kotak 100g" and row["uom"] == "EA" and row["in_asm_list"] is False,
+            str(row),
+        )
+        again = client.post(f"/api/skus/{sku_id}/create-in-wms", json={"wms_sku": "140999"})
+        check("no second create", again.status_code == 409 and "#18" in again.json()["detail"], again.text)
+
+        # A later WMS barcode list that holds the barcode marks the row as in the ASM list.
+        later = {"id": "m2", "barcodes": master["barcodes"] + [{"sku": "140999", "barcode": "9551000990011", "uom": "EA"}]}
+        conn.execute(
+            "INSERT INTO mqtt_log (received_at, topic, qos, retain, payload_size, payload_text, payload_base64, truncated) VALUES (?, 'WMS/asm/master/barcode', 0, 0, 10, ?, 0, 0)",
+            (web.iso_now(), json.dumps(later)),
+        )
+        conn.commit()
+        listing = client.get("/api/skus").json()
+        row = next(r for r in listing["skus"] if r["id"] == sku_id)
+        check("in asm list after a later sync", row["in_asm_list"] is True and listing["master_logged"] is True)
+
+        # The session is reused, and signed in again once when the WMS ends it (401, then a redirect to the login page).
+        conn.execute("DELETE FROM mqtt_log WHERE topic = 'WMS/asm/master/barcode'")
+        conn.commit()
+        second = client.post("/api/skus", json={"sku": "UTM-WMS-2", "name": "Two", "barcode": "9551000990022"}).json()["id"]
+        third = client.post("/api/skus", json={"sku": "UTM-WMS-3", "name": "Three", "barcode": "9551000990033"}).json()["id"]
+        logins = state["logins"]
+        ok2 = client.post(f"/api/skus/{second}/create-in-wms", json={"wms_sku": "140998"})
+        check("session reused", ok2.status_code == 200 and state["logins"] == logins, ok2.text)
+        state["sessions"].clear()
+        ok3 = client.post(f"/api/skus/{third}/create-in-wms", json={"wms_sku": "140997"})
+        check("signs in again after a 401", ok3.status_code == 200 and state["logins"] == logins + 1, ok3.text)
+        state["sessions"].clear()
+        state["unauth"] = "redirect"
+        fourth = client.post("/api/skus", json={"sku": "UTM-WMS-4", "name": "Four", "barcode": "9551000990044"}).json()["id"]
+        ok4 = client.post(f"/api/skus/{fourth}/create-in-wms", json={"wms_sku": "140996"})
+        check("signs in again after a redirect", ok4.status_code == 200 and state["logins"] == logins + 2, ok4.text)
+
+        # Wrong saved credentials give a clear message, and the password never appears in it.
+        client.put("/api/settings", json={"wms_password": "not-the-password"})
+        fifth = client.post("/api/skus", json={"sku": "UTM-WMS-5", "name": "Five", "barcode": "9551000990055"}).json()["id"]
+        denied = client.post(f"/api/skus/{fifth}/create-in-wms", json={"wms_sku": "140995"})
+        check("bad credentials explained", denied.status_code == 401 and "Invalid username or password" in denied.json()["detail"] and "not-the-password" not in denied.text, denied.text)
+        client.put("/api/settings", json={"clear_wms_password": True, "wms_username": ""})
+        unset = client.post(f"/api/skus/{fifth}/create-in-wms", json={"wms_sku": "140995"})
+        check("unset credentials explained", unset.status_code == 400 and "not set" in unset.json()["detail"], unset.text)
+        check("wms never touches mqtt", len(waves.sender.published) == state["mqtt_before"])
+        client_src = (ROOT / "web" / "backend" / "wms_client.py").read_text()
+        check("wms client has no mqtt or logging of secrets", "paho" not in client_src and "logging" not in client_src and "print(" not in client_src)
+    finally:
+        server.shutdown()
+
 
 def verify_pi() -> None:
     os.environ["PI_DATA"] = tempfile.mkdtemp(prefix="utm-pi-")

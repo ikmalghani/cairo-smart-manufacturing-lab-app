@@ -8,6 +8,9 @@ import type {
   Sku,
   Status,
   WaveDraft,
+  WmsCreated,
+  WmsPlan,
+  WmsTest,
   WaveRecord,
   WaveStatus,
   TelemetryPoint,
@@ -60,7 +63,7 @@ export const lampsOff = () => request<Status["stacklight"]>("/api/stacklight/off
 export const getTelemetry = () =>
   request<{ current: TelemetryPoint | null; history: TelemetryPoint[]; error: string | null }>("/api/telemetry");
 export const getDetections = () => request<{ detections: Detection[]; error?: string | null }>("/api/detections");
-export const listSkus = (q?: string) => request<{ skus: Sku[] }>(`/api/skus${q ? `?q=${encodeURIComponent(q)}` : ""}`);
+export const listSkus = (q?: string) => request<{ skus: Sku[]; master_logged?: boolean }>(`/api/skus${q ? `?q=${encodeURIComponent(q)}` : ""}`);
 export const createSku = (body: { sku: string; name: string; barcode: string; uom: string; asm_sku?: string; asm_description?: string }) =>
   request<Sku>("/api/skus", { method: "POST", body: JSON.stringify(body) });
 export const updateSku = (id: number, body: { sku: string; name: string; barcode: string; uom: string; asm_sku: string; asm_description: string }) =>
@@ -123,3 +126,11 @@ export const pushConfig = (body: Record<string, unknown>) =>
     method: "POST",
     body: JSON.stringify(body),
   });
+
+export type WmsCreateInput = { wms_sku?: string; description?: string; category_id?: string; barcode?: string };
+export const testWms = (body: { wms_base_url: string; wms_username: string; wms_password: string }) =>
+  request<WmsTest>("/api/wms/test", { method: "POST", body: JSON.stringify(body) });
+export const previewCreateInWms = (id: number, body: WmsCreateInput) =>
+  request<WmsPlan>("/api/skus/" + id + "/create-in-wms/preview", { method: "POST", body: JSON.stringify(body) });
+export const createInWms = (id: number, body: WmsCreateInput) =>
+  request<WmsCreated>("/api/skus/" + id + "/create-in-wms", { method: "POST", body: JSON.stringify(body) });
