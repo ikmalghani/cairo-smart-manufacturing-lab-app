@@ -1,9 +1,48 @@
 import { useEffect, useState } from "react";
+import { Link2 } from "lucide-react";
 import { Link, useOutletContext } from "react-router-dom";
-import { ApiError, createSku, deleteSku, exportSkus, importSkus, listSkus, syncSkus, updateSku } from "../api";
+import {
+  ApiError,
+  applyWmsMatch,
+  createSku,
+  deleteSku,
+  exportSkus,
+  importSkus,
+  listSkus,
+  previewWmsMatch,
+  syncSkus,
+  updateSku,
+} from "../api";
 import type { OutletContext } from "../components/Shell";
 import { Button, Field, ModelStatus, Notice, SelectInput, TextInput } from "../components/ui";
-import type { Sku } from "../types";
+import type { Sku, WmsMatchPreview } from "../types";
+
+function klStamp(iso: string) {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return iso;
+  return new Intl.DateTimeFormat("en-GB", {
+    timeZone: "Asia/Kuala_Lumpur",
+    day: "2-digit",
+    month: "short",
+    year: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hour12: false,
+  }).format(date);
+}
+
+function FromTo({ from, to, changed, mono = false }: { from: string; to: string; changed: boolean; mono?: boolean }) {
+  const cls = mono ? "num" : "";
+  if (!changed) return <span className={`${cls} text-secondary`}>{from || "—"}</span>;
+  return (
+    <span className={cls}>
+      <span className="text-secondary">{from || "—"}</span>
+      <span className="px-1 text-muted">→</span>
+      <span>{to || "—"}</span>
+    </span>
+  );
+}
 
 const EMPTY = { sku: "", name: "", barcode: "", uom: "EA", asm_sku: "", asm_description: "" };
 
@@ -17,6 +56,10 @@ export function SkuPage() {
   const [syncText, setSyncText] = useState("");
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [matchOpen, setMatchOpen] = useState(false);
+  const [match, setMatch] = useState<WmsMatchPreview | null>(null);
+  const [matchBusy, setMatchBusy] = useState(false);
+  const [matchError, setMatchError] = useState<string | null>(null);
   const { status } = useOutletContext<OutletContext>();
 
   async function reload(q = query) {
@@ -101,6 +144,36 @@ export function SkuPage() {
     }
   }
 
+  async function onMatchPreview() {
+    setMatchOpen(true);
+    setMatchBusy(true);
+    setMatchError(null);
+    setMatch(null);
+    try {
+      setMatch(await previewWmsMatch());
+    } catch (err) {
+      setMatchError(err instanceof Error ? err.message : "Could not read the MQTT log");
+    } finally {
+      setMatchBusy(false);
+    }
+  }
+
+  async function onMatchApply() {
+    setMatchBusy(true);
+    setMatchError(null);
+    try {
+      const result = await applyWmsMatch();
+      const applied = result.applied ?? 0;
+      setMatch(result);
+      await reload();
+      setNotice(applied === 1 ? "Matched 1 product from WMS" : `Matched ${applied} products from WMS`);
+    } catch (err) {
+      setMatchError(err instanceof Error ? err.message : "Could not apply the match");
+    } finally {
+      setMatchBusy(false);
+    }
+  }
+
   async function onSync() {
     setError(null);
     try {
@@ -149,6 +222,10 @@ export function SkuPage() {
         <Button type="button" tone="quiet" onClick={onSync} disabled={!status?.pi_online}>
           Sync with Pi / WMS master
         </Button>
+        <Button type="button" tone="quiet" className="inline-flex items-center gap-2" onClick={onMatchPreview}>
+          <Link2 size={16} strokeWidth={1.5} />
+          Match from WMS
+        </Button>
         <Button type="button" onClick={openNew}>
           Add product
         </Button>
@@ -168,6 +245,122 @@ export function SkuPage() {
       ) : null}
       {notice ? <Notice tone="ok">{notice}</Notice> : null}
       {error ? <Notice tone="err">{error}</Notice> : null}
+      {matchOpen ? (
+        <section className="panel flex flex-col gap-4 p-4" aria-label="Match from WMS">
+          <div className="flex flex-wrap items-center gap-3">
+            <Link2 size={16} strokeWidth={1.5} />
+            <h2 className="mr-auto font-medium">Match from WMS</h2>
+            {match?.available ? (
+              <Button type="button" onClick={onMatchApply} disabled={matchBusy || match.change_count === 0}>
+                {match.change_count === 1 ? "Apply 1 change" : `Apply ${match.change_count} changes`}
+              </Button>
+            ) : null}
+            <Button type="button" tone="quiet" onClick={() => setMatchOpen(false)}>
+              Close
+            </Button>
+          </div>
+          <p className="text-[13px] text-secondary">
+            Copies the ASM SKU and UOM from the newest WMS barcode list in the MQTT log, matched by barcode. An empty ASM
+            description is filled from logged WMS waves. Labels, names, barcodes, samples and models are not changed, and
+            nothing is published.
+          </p>
+          {matchBusy && !match ? <p className="text-[13px] text-secondary">Reading the MQTT log…</p> : null}
+          {matchError ? <Notice tone="err">{matchError}</Notice> : null}
+          {match && !match.available ? <Notice tone="err">{match.detail || "No WMS barcode list in the MQTT log yet"}</Notice> : null}
+          {match?.available && match.source ? (
+            <>
+              <p className="text-[13px] text-secondary">
+                WMS barcode list received <span className="num">{klStamp(match.source.received_at)}</span> (MYT),{" "}
+                <span className="num">{match.source.count}</span> barcodes
+                {match.source.message_id ? (
+                  <>
+                    , message id <span className="num">{match.source.message_id}</span>
+                  </>
+                ) : null}
+              </p>
+              {typeof match.applied === "number" ? (
+                <Notice tone="ok">{match.applied === 1 ? "Applied 1 change" : `Applied ${match.applied} changes`}</Notice>
+              ) : null}
+              <div className="overflow-auto">
+                <table className="w-full border-collapse text-left">
+                  <thead className="text-secondary">
+                    <tr className="border-b border-[rgba(237,237,237,0.08)]">
+                      {["Label", "Barcode", "ASM SKU", "UOM", "ASM description", ""].map((heading, index) => (
+                        <th key={heading || `state-${index}`} className="px-3 py-2 font-medium">
+                          {heading}
+                        </th>
+                      ))}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {match.matched.length === 0 ? (
+                      <tr>
+                        <td colSpan={6} className="px-3 py-4 text-secondary">
+                          No app product has a barcode from this WMS list
+                        </td>
+                      </tr>
+                    ) : null}
+                    {match.matched.map((row) => (
+                      <tr key={row.id} className="border-b border-[rgba(237,237,237,0.08)]">
+                        <td className="num px-3 py-2">{row.sku}</td>
+                        <td className="num px-3 py-2">{row.barcode}</td>
+                        <td className="px-3 py-2">
+                          <FromTo from={row.current.asm_sku} to={row.proposed.asm_sku} changed={row.changes.asm_sku} mono />
+                        </td>
+                        <td className="px-3 py-2">
+                          <FromTo from={row.current.uom} to={row.proposed.uom} changed={row.changes.uom} mono />
+                        </td>
+                        <td className="px-3 py-2">
+                          <FromTo
+                            from={row.current.asm_description}
+                            to={row.proposed.asm_description}
+                            changed={row.changes.asm_description}
+                          />
+                        </td>
+                        <td className="px-3 py-2 text-secondary">{row.changed ? "Change" : "No change"}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+              <div className="grid gap-4 md:grid-cols-2">
+                <div>
+                  <h3 className="mb-2 text-[13px] text-secondary">
+                    Not in app (<span className="num">{match.not_in_app.length}</span>)
+                  </h3>
+                  {match.not_in_app.length === 0 ? (
+                    <p className="text-[13px] text-muted">Every WMS barcode has an app product</p>
+                  ) : (
+                    <ul className="flex flex-col gap-1 text-[13px]">
+                      {match.not_in_app.map((item) => (
+                        <li key={item.barcode} className="num">
+                          {item.asm_sku || "—"} · {item.barcode} · {item.uom || "—"}
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+                <div>
+                  <h3 className="mb-2 text-[13px] text-secondary">
+                    App products with no WMS match (<span className="num">{match.unmatched_app.length}</span>)
+                  </h3>
+                  {match.unmatched_app.length === 0 ? (
+                    <p className="text-[13px] text-muted">Every app product matched a WMS barcode</p>
+                  ) : (
+                    <ul className="flex flex-col gap-1 text-[13px]">
+                      {match.unmatched_app.map((item) => (
+                        <li key={item.id}>
+                          <span className="num">{item.sku}</span> · <span className="num">{item.barcode || "no barcode"}</span>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              </div>
+            </>
+          ) : null}
+        </section>
+      ) : null}
       <div className="panel min-h-0 flex-1 overflow-auto">
         <table className="w-full border-collapse text-left">
           <thead className="sticky top-0 bg-card text-secondary">

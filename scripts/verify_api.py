@@ -450,6 +450,135 @@ def verify_web() -> None:
         history = client.get("/api/waves").json()["waves"]
         check("wave history", any(row["wave_no"] == "WAVE-OK" and row["complete_count"] == 1 for row in history))
 
+        conn = web.db.get_conn()
+        conn.execute("DELETE FROM mqtt_log WHERE topic IN ('WMS/asm/master/barcode', 'WMS/asm/wave/download')")
+        conn.commit()
+        none_yet = client.get("/api/skus/wms-match")
+        check(
+            "wms match no master",
+            none_yet.status_code == 200
+            and none_yet.json()["available"] is False
+            and none_yet.json()["detail"] == "No WMS barcode list in the MQTT log yet"
+            and none_yet.json()["matched"] == [],
+            none_yet.text,
+        )
+        none_apply = client.post("/api/skus/wms-match/apply").json()
+        check("wms match no master apply", none_apply["available"] is False and none_apply["applied"] == 0)
+
+        def add_sku(label: str, barcode: str, uom: str = "EA", asm: str = "", desc: str = ""):
+            res = client.post("/api/skus", json={"sku": label, "name": label, "barcode": barcode, "uom": uom, "asm_sku": asm, "asm_description": desc})
+            check(f"wms match seed {label}", res.status_code == 200, res.text)
+            return res.json()["id"]
+
+        add_sku("wm_cookie", " 7622202037634 ")
+        add_sku("wm_kept_desc", "9551003200001", "EA", "", "typed by hand")
+        add_sku("wm_same", "9551003200002", "CTN", "320002", "same item")
+        add_sku("wm_local", "9551003999000")
+        mqtt_log.record_payload(
+            "WMS/asm/wave/download",
+            1,
+            False,
+            json.dumps({"waveNo": "WAVE-26120001", "orders": [{"orderNo": "ORD-202612-0001", "items": [
+                {"orderLineNo": 1, "sku": "140140", "skuDescription": "cadburry cookies 50g", "qty": 1, "uom": "EA"},
+                {"orderLineNo": 2, "sku": "320001", "skuDescription": "wave description", "qty": 1, "uom": "EA"},
+            ]}]}).encode(),
+        )
+        mqtt_log.record_payload(
+            "WMS/asm/master/barcode",
+            0,
+            False,
+            json.dumps({"id": 1, "syncType": "full", "barcodes": [{"sku": "OLD", "uom": "EA", "barcode": "7622202037634"}]}).encode(),
+        )
+        mqtt_log.record_payload(
+            "WMS/asm/master/barcode",
+            0,
+            False,
+            json.dumps(
+                {
+                    "id": 181227,
+                    "syncType": "full",
+                    "barcodes": [
+                        {"sku": "140140", "uom": "EA", "barcode": "7622202037634", "qtyPerUom": 1},
+                        {"sku": "320001", "uom": "PK", "barcode": "9551003200001", "qtyPerUom": 1},
+                        {"sku": "320002", "uom": "CTN", "barcode": "9551003200002", "qtyPerUom": 1},
+                        {"sku": "320003", "uom": "EA", "barcode": "9551003200003", "qtyPerUom": 1},
+                    ],
+                }
+            ).encode(),
+        )
+        mqtt_log.record_payload("WMS/asm/master/barcode", 0, False, b"not json")
+        mqtt_log.record_payload("WMS/asm/master/barcode", 0, False, json.dumps({"id": 2, "ack": True}).encode())
+
+        def sku_snapshot():
+            return [dict(row) for row in conn.execute("SELECT * FROM skus ORDER BY id")]
+
+        def samples_snapshot():
+            return conn.execute("SELECT COUNT(*) AS n FROM samples").fetchone()["n"]
+
+        published_before = len(waves.sender.published)
+        before_rows = sku_snapshot()
+        before_samples = samples_snapshot()
+        preview = client.get("/api/skus/wms-match").json()
+        by_label = {row["sku"]: row for row in preview["matched"]}
+        check(
+            "wms match source",
+            preview["available"] is True and preview["source"]["message_id"] == "181227" and preview["source"]["count"] == 4,
+            str(preview.get("source")),
+        )
+        cookie = by_label.get("wm_cookie", {})
+        check(
+            "wms match preview",
+            cookie.get("proposed", {}).get("asm_sku") == "140140"
+            and cookie["current"]["asm_sku"] == ""
+            and cookie["proposed"]["asm_description"] == "cadburry cookies 50g"
+            and cookie["changed"] is True,
+            str(cookie),
+        )
+        kept_desc = by_label.get("wm_kept_desc", {})
+        check(
+            "wms match keeps description",
+            kept_desc.get("proposed", {}).get("asm_sku") == "320001"
+            and kept_desc["proposed"]["uom"] == "PK"
+            and kept_desc["proposed"]["asm_description"] == "typed by hand"
+            and kept_desc["changes"]["asm_description"] is False,
+            str(kept_desc),
+        )
+        same = by_label.get("wm_same", {})
+        check("wms match unchanged flagged", same.get("changed") is False, str(same))
+        check("wms match change count", preview["change_count"] == 2, str(preview["change_count"]))
+        check("wms match not in app", [row["asm_sku"] for row in preview["not_in_app"]] == ["320003"], str(preview["not_in_app"]))
+        check("wms match unmatched app", "wm_local" in [row["sku"] for row in preview["unmatched_app"]] and "wm_cookie" not in [row["sku"] for row in preview["unmatched_app"]])
+        check("wms match preview writes nothing", sku_snapshot() == before_rows)
+
+        applied = client.post("/api/skus/wms-match/apply").json()
+        after = {row["sku"]: row for row in sku_snapshot()}
+        before_by = {row["sku"]: row for row in before_rows}
+        check("wms match applied", applied["applied"] == 2, str(applied.get("applied")))
+        check(
+            "wms match writes asm fields",
+            after["wm_cookie"]["asm_sku"] == "140140"
+            and after["wm_cookie"]["asm_description"] == "cadburry cookies 50g"
+            and after["wm_kept_desc"]["asm_sku"] == "320001"
+            and after["wm_kept_desc"]["uom"] == "PK"
+            and after["wm_kept_desc"]["asm_description"] == "typed by hand",
+        )
+        check(
+            "wms match keeps label name barcode",
+            len(after) == len(before_by)
+            and all(
+                after[label]["name"] == row["name"] and after[label]["barcode"] == row["barcode"] and after[label]["sku"] == label
+                for label, row in before_by.items()
+            )
+            and after["wm_local"] == before_by["wm_local"]
+            and after["wm_same"] == before_by["wm_same"],
+        )
+        check("wms match keeps samples", samples_snapshot() == before_samples)
+        check("wms match publishes nothing", len(waves.sender.published) == published_before)
+        again = client.post("/api/skus/wms-match/apply").json()
+        check("wms match idempotent", again["applied"] == 0 and again["change_count"] == 0)
+        match_src = (ROOT / "web" / "backend" / "wms_match.py").read_text()
+        check("wms match local only", "publish(" not in match_src and "import mqtt" not in match_src and "httpx" not in match_src and "paho" not in match_src)
+
 
 def verify_pi() -> None:
     os.environ["PI_DATA"] = tempfile.mkdtemp(prefix="utm-pi-")

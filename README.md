@@ -122,7 +122,9 @@ Products live in the console SQLite database, not on the Pi, until you push conf
 - `{"barcodes": [{sku, barcode, uom, name?}]}` (a WMS master payload)
 - A vision-identify `classes.json` file: a JSON list of class name strings, or `{"classes": ["SKU-A", "SKU-B"]}`. Each name becomes a SKU. The barcode is left blank if the file has none, and a later import of the same SKU does not wipe a barcode you already typed.
 
-The predicted label must equal the SKU string before the responder will ack a barcode. `asm_sku` is the WMS/ASM code used only by the Waves page (for example `140140`). It is not sent to the Pi and it is not part of master sync. Leaving it out of an import does not clear a code you already saved.
+The predicted label must equal the SKU string before the responder will ack a barcode. **Match from WMS** on the SKU page fills in the ASM SKU and UOM from the WMS barcode list. It reads the newest `WMS/asm/master/barcode` message stored in the MQTT log and matches each app product by barcode. An empty `asm_description` is filled from the newest logged `WMS/asm/wave/download` item with the same ASM SKU; a description you already saved is never overwritten. The preview shows the source message time, each matched product with its current and proposed values, WMS barcodes with no app product (**Not in app**), and app products with no WMS match. **Apply** writes only the matched changes to `asm_sku`, `uom` and `asm_description`. It never creates, renames or deletes products, never changes a label, name or barcode, and never touches samples or models. It reads only the console database: nothing is published on MQTT and the Pi is not called. If no WMS barcode list has been logged, the panel says **No WMS barcode list in the MQTT log yet**. After applying, push config to the Pi as usual if the UOM changed.
+
+`asm_sku` is the WMS/ASM code used only by the Waves page (for example `140140`). It is not sent to the Pi and it is not part of master sync. Leaving it out of an import does not clear a code you already saved.
 
 ## Waves
 

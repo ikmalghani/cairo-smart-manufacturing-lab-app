@@ -13,6 +13,7 @@ import type {
   TelemetryPoint,
   TrainStatus,
   WorkerModel,
+  WmsMatchPreview,
 } from "./types";
 
 export class ApiError extends Error {}
@@ -72,6 +73,8 @@ export const importSkus = (file: File) => {
 };
 export const syncSkus = () =>
   request<{ ok: boolean; payload: unknown; detail?: string }>("/api/skus/sync", { method: "POST" });
+export const previewWmsMatch = () => request<WmsMatchPreview>("/api/skus/wms-match");
+export const applyWmsMatch = () => request<WmsMatchPreview>("/api/skus/wms-match/apply", { method: "POST" });
 export const waveDefaults = () => request<WaveStatus>("/api/waves/defaults");
 export const waveStatus = () => request<WaveStatus>("/api/waves/status");
 export const listWaves = () => request<{ waves: WaveRecord[] }>("/api/waves");

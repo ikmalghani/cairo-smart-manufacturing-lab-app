@@ -24,6 +24,7 @@ from pydantic import BaseModel, Field
 import db
 import mqtt_log
 import waves
+import wms_match
 from configsync import compare_push
 
 app = FastAPI(title="UTM station", version="1.0.0")
@@ -1199,6 +1200,24 @@ async def import_skus(file: UploadFile = File(...)) -> dict:
         upserted += 1
     conn.commit()
     return {"ok": True, "upserted": upserted}
+
+
+@app.get("/api/skus/wms-match")
+def preview_wms_match() -> dict:
+    try:
+        return wms_match.build_preview()
+    except wms_match.NoMasterList as exc:
+        return wms_match.unavailable(str(exc))
+
+
+@app.post("/api/skus/wms-match/apply")
+def apply_wms_match() -> dict:
+    try:
+        return wms_match.apply()
+    except wms_match.NoMasterList as exc:
+        result = wms_match.unavailable(str(exc))
+        result["applied"] = 0
+        return result
 
 
 def _wave_body(body: WaveIn) -> dict:

@@ -205,3 +205,25 @@ export type BrokerTest = {
   detail: string;
   probe?: string;
 };
+
+export type WmsMatchRow = {
+  id: number;
+  sku: string;
+  name: string;
+  barcode: string;
+  current: { asm_sku: string; uom: string; asm_description: string };
+  proposed: { asm_sku: string; uom: string; asm_description: string };
+  changes: { asm_sku: boolean; uom: boolean; asm_description: boolean };
+  changed: boolean;
+};
+
+export type WmsMatchPreview = {
+  available: boolean;
+  detail: string | null;
+  source: { log_id: number; received_at: string; message_id: string | null; count: number } | null;
+  matched: WmsMatchRow[];
+  not_in_app: { asm_sku: string; barcode: string; uom: string }[];
+  unmatched_app: { id: number; sku: string; name: string; barcode: string; asm_sku: string }[];
+  change_count: number;
+  applied?: number;
+};
