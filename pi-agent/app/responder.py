@@ -41,6 +41,10 @@ class Responder:
         self.config = dict(DEFAULTS)
         self.connected = False
         self.trials = deque(maxlen=50)
+        # The WMS broadcasts its master barcode list every ~30 min. Keep it apart
+        # from the SKU list the console pushes, so a WMS sync can't wipe the
+        # label -> barcode mapping the responder relies on.
+        self.master_barcodes: list = []
         self._lock = threading.Lock()
         self._client = None
 
@@ -60,9 +64,11 @@ class Responder:
     def barcode_for(self, sku: str) -> str | None:
         with self._lock:
             rows = list(self.config.get("barcodes") or [])
-        for row in rows:
-            if row.get("sku") == sku:
-                return row.get("barcode")
+            master = list(self.master_barcodes)
+        for source in (rows, master):
+            for row in source:
+                if isinstance(row, dict) and row.get("sku") == sku and row.get("barcode"):
+                    return row.get("barcode")
         return None
 
     def remember(self, request: dict, response: dict, latency_ms: float, error: str | None = None) -> None:
@@ -175,7 +181,7 @@ class Responder:
             identify = self.config["topic_identify"]
         if topic == master:
             with self._lock:
-                self.config["barcodes"] = payload.get("barcodes") or []
+                self.master_barcodes = payload.get("barcodes") or []
             return
         if topic == control:
             mode = payload.get("mode")
