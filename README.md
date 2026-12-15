@@ -214,6 +214,8 @@ Update everything on the GPU workstation with one command. It pulls, rebuilds th
 
 The worker image installs torch from `TORCH_INDEX`, which defaults to the CUDA 12.8 wheels (`https://download.pytorch.org/whl/cu128`). Blackwell GPUs such as the RTX 5090 (sm_120) need CUDA 12.8 wheels, which start with PyTorch 2.7. The CUDA 12.4 index stops at PyTorch 2.6.0, which has no sm_120 kernels. CUDA 12.8 wheels need NVIDIA driver 570 or newer on the host. The image also bakes in `yolov8n.pt`, `yolo11n.pt` and the Arial font, so training never downloads anything.
 
+The worker image is built with BuildKit, uv and a package cache that is kept between builds. The first build after this change downloads torch once more, because the cache is new. Later builds reuse the cached wheels, and `./update.sh` skips the worker build altogether when nothing under `inference-worker/` changed and the image was built with the same `TORCH_INDEX`. `./update.sh --rebuild` builds it anyway.
+
 By hand, the worker on its own:
 
 ```bash

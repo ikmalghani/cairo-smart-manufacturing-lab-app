@@ -9,6 +9,9 @@
 # CPU only: TORCH_INDEX=https://download.pytorch.org/whl/cpu docker compose -f docker-compose.worker.yml up -d --build
 # From the repository root, ./update.sh does all of this.
 #
+# The build uses BuildKit cache mounts. The first build after the switch to uv downloads torch once more;
+# later builds reuse the cached wheels and are much faster.
+#
 # Weights live in the worker-data volume under /data/models/<name>.pt.
 # catalog.json records origin trained or imported. A hand-copied detector.pt
 # is kept as an imported model named detector and is not overwritten.
