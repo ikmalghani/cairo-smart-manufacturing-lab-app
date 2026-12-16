@@ -7,12 +7,12 @@ import type { Status } from "../types";
 
 const NAV = [
   { to: "/connect", label: "Connect", icon: Cable, end: false },
+  { to: "/station", label: "Station", icon: Video, end: false },
   { to: "/capture", label: "Capture & train", icon: Crosshair, end: false },
   { to: "/skus", label: "SKU database", icon: Database, end: false },
   { to: "/waves", label: "Waves", icon: Send, end: false },
   { to: "/models", label: "Models", icon: Boxes, end: false },
   { to: "/inference", label: "Inference", icon: Cpu, end: false },
-  { to: "/station", label: "Station", icon: Video, end: false },
   { to: "/mqtt", label: "MQTT log", icon: ScrollText, end: false },
   { to: "/guide", label: "Guide", icon: BookOpen, end: false },
 ];
