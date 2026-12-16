@@ -130,9 +130,19 @@ The predicted label must equal the SKU string before the responder will ack a ba
 
 A product added here can also be created in the WMS web app, so the normal master barcode sync (about every 30 minutes) delivers it to the ASM. Enter the WMS address, username and password under Connect, WMS web login, and press Test WMS login. The password stays on the station and is never returned by the API. Then press Create in WMS on a SKU database row or on Capture and train. The dialog shows the code, description and category, and checks the latest WMS barcode list in the MQTT log first: a barcode or SKU that is already there is refused, and with no list logged it warns that duplicates could not be checked. Nothing is published to MQTT. The row then shows In WMS (#id), and In ASM list once a later master list holds its barcode.
 
+### Sync now
+
+**Sync now** forces the WMS-to-ASM master barcode sync, so a product created in the WMS does not have to wait for the WMS's own full sync, which keeps running about every 30 minutes. The button is on the SKU database header, next to Match from WMS, and on the Connect page in the WMS web login card.
+
+The dialog reads every material from the WMS web API (the same login as Create in WMS). It uses MasterRecord/List, and if that answer leaves out the SKU and barcode rows it reads each material with MasterRecord/Retrieve. It builds one entry per SKU barcode (`sku`, `uom` from UomCode or EA, `barcode`, `qtyPerUom`) and compares it with the newest `WMS/asm/master/barcode` message in the MQTT log, showing the counts and the added, removed and changed barcodes. It says: "This replaces the ASM's barcode list with what the WMS has now." When barcodes would be removed, a checkbox must be ticked before Send.
+
+Send publishes one message, `{"id": ..., "syncType": "full", "barcodes": [...]}`, on `WMS/asm/master/barcode` at QoS 1 without retain, from its own MQTT connection with a unique client id, and waits up to 10 s for the ack on `WMS/asm/master/barcode/ack`. This is only done after the confirmation in that dialog; preview publishes nothing. It refuses to send if the WMS could not be read or returned no barcodes, and if there are removals that were not confirmed. Each forced sync is saved (time, counts, result) and listed in the dialog.
+
+Assumptions: the message `id` is the latest logged WMS master id + 1, or the epoch time in milliseconds when no master id is known. QoS 1 and retain false follow the lab tutorial script, because the MQTT log cannot show the QoS the WMS publishes at (the console subscribes at QoS 0, so stored messages show QoS 0). The ack topic and the shape of the WMS List answer have not been checked against the real WMS.
+
 ## Waves
 
-**Waves** sends one order wave straight to the ASM. Press **Send** and confirm. That confirmation is the only time the console publishes anything. The message is JSON at QoS 1 on `WMS/asm/wave/download`:
+**Waves** sends one order wave straight to the ASM. Press **Send** and confirm. That confirmation, and the confirmed Sync now dialog, are the only times the console publishes anything. The message is JSON at QoS 1 on `WMS/asm/wave/download`:
 
 ```json
 {"waveNo":"WAVE-APP-20260809143000","warehouseId":"WH01","orders":[{"orderNo":"ORD-APP-20260809143000","consigneeId":"CUST-101","route":"ALPHAA-1","stop":"Stop A1","items":[{"orderLineNo":1,"sku":"140140","skuDescription":"cadburry cookies 50g (2 x 25g)","qty":3,"uom":"EA","volume":0}]}]}

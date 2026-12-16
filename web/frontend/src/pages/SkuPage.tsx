@@ -14,6 +14,7 @@ import {
   updateSku,
 } from "../api";
 import { CreateInWmsDialog, WmsBadges } from "../components/CreateInWmsDialog";
+import { SyncNowDialog } from "../components/SyncNowDialog";
 import type { OutletContext } from "../components/Shell";
 import { Button, Field, ModelStatus, Notice, SelectInput, TextInput } from "../components/ui";
 import type { Sku, WmsMatchPreview } from "../types";
@@ -58,6 +59,7 @@ export function SkuPage() {
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [wmsFor, setWmsFor] = useState<Sku | null>(null);
+  const [syncNowOpen, setSyncNowOpen] = useState(false);
   const [matchOpen, setMatchOpen] = useState(false);
   const [match, setMatch] = useState<WmsMatchPreview | null>(null);
   const [matchBusy, setMatchBusy] = useState(false);
@@ -227,6 +229,9 @@ export function SkuPage() {
         <Button type="button" tone="quiet" className="inline-flex items-center gap-2" onClick={onMatchPreview}>
           <Link2 size={16} strokeWidth={1.5} />
           Match from WMS
+        </Button>
+        <Button type="button" tone="quiet" onClick={() => setSyncNowOpen(true)}>
+          Sync now
         </Button>
         <Button type="button" onClick={openNew}>
           Add product
@@ -412,6 +417,7 @@ export function SkuPage() {
           </tbody>
         </table>
       </div>
+      {syncNowOpen ? <SyncNowDialog onClose={() => setSyncNowOpen(false)} /> : null}
       {wmsFor ? (
         <CreateInWmsDialog
           sku={wmsFor}

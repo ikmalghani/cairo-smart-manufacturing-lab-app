@@ -26,6 +26,7 @@ import mqtt_log
 import waves
 import wms_client
 import wms_match
+import wms_sync
 from configsync import compare_push
 
 app = FastAPI(title="UTM station", version="1.0.0")
@@ -1341,6 +1342,33 @@ def create_in_wms(sku_id: int, body: WmsCreateIn | None = None) -> dict:
         "SELECT s.*, (SELECT COUNT(*) FROM samples m WHERE m.sku_id = s.id) AS samples FROM skus s WHERE s.id = ?", (sku_id,)
     ).fetchone()
     return {"ok": True, "entity_id": entity, "sku": dict(row), "warnings": plan["warnings"], "note": plan["note"]}
+
+
+class SyncNowIn(BaseModel):
+    confirm_removals: bool = False
+
+
+@app.post("/api/wms/sync-now/preview")
+def preview_sync_now() -> dict:
+    """Build the master sync payload from the WMS and compare it with the latest logged WMS master. Publishes nothing."""
+    try:
+        return wms_sync.build_plan()
+    except wms_sync.SyncError as exc:
+        raise HTTPException(exc.status, exc.message) from exc
+
+
+@app.post("/api/wms/sync-now")
+def sync_now(body: SyncNowIn | None = None) -> dict:
+    """Publish one full master sync on WMS/asm/master/barcode. Only called after the user confirms the Sync now dialog."""
+    try:
+        return wms_sync.send(bool(body and body.confirm_removals))
+    except wms_sync.SyncError as exc:
+        raise HTTPException(exc.status, exc.message) from exc
+
+
+@app.get("/api/wms/sync-now/history")
+def sync_now_history() -> dict:
+    return {"history": wms_sync.history()}
 
 
 @app.post("/api/wms/test")

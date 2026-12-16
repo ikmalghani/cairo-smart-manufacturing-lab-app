@@ -3,6 +3,7 @@ import { useOutletContext } from "react-router-dom";
 import { getSettings, pushConfig, saveSettings, testBroker, testPi, testWms } from "../api";
 import type { OutletContext } from "../components/Shell";
 import { Button, Field, Notice, TextInput } from "../components/ui";
+import { SyncNowDialog } from "../components/SyncNowDialog";
 import type { BrokerTest, PiTest, Settings, WmsTest } from "../types";
 
 type Form = {
@@ -59,6 +60,7 @@ export function ConnectPage() {
   const [piResult, setPiResult] = useState<PiTest | null>(null);
   const [brokerResult, setBrokerResult] = useState<BrokerTest | null>(null);
   const [wmsResult, setWmsResult] = useState<WmsTest | null>(null);
+  const [syncNowOpen, setSyncNowOpen] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -301,6 +303,9 @@ export function ConnectPage() {
               <Button type="button" tone="quiet" onClick={onTestWms} disabled={busy}>
                 Test WMS login
               </Button>
+              <Button type="button" tone="quiet" onClick={() => setSyncNowOpen(true)}>
+                Sync now
+              </Button>
             </div>
             {wmsResult ? <Notice tone={wmsResult.ok ? "ok" : "err"}>{wmsResult.detail}</Notice> : null}
           </section>
@@ -377,6 +382,7 @@ export function ConnectPage() {
         {notice ? <Notice tone="ok">{notice}</Notice> : null}
         {error ? <Notice tone="err">{error}</Notice> : null}
       </div>
+      {syncNowOpen ? <SyncNowDialog onClose={() => setSyncNowOpen(false)} /> : null}
     </div>
   );
 }

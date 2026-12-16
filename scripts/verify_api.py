@@ -623,6 +623,7 @@ def verify_web() -> None:
         check("wms match local only", "publish(" not in match_src and "import mqtt" not in match_src and "httpx" not in match_src and "paho" not in match_src)
 
         verify_wms(client, web, waves)
+        verify_sync_now(client, web, waves)
 
 
 def verify_wms(client, web, waves) -> None:
@@ -869,6 +870,270 @@ def verify_wms(client, web, waves) -> None:
         check("wms client has no mqtt or logging of secrets", "paho" not in client_src and "print(" not in client_src)
     finally:
         server.shutdown()
+
+
+def verify_sync_now(client, web, waves) -> None:
+    """Sync now against a fake WMS and a tiny MQTT broker, both running only inside this test."""
+    import http.server
+    import socket
+    import socketserver
+
+    wms = {"children": True, "materials": [], "retrieve_calls": 0}
+
+    def material(eid, sku, barcodes, uom="EA", qty=1):
+        return {
+            "EntityId": eid,
+            "MaterialNumber": sku,
+            "MaterialSku": [{"Sku": sku, "Description": sku, "UomId": 1, "UomCode": uom, "QtyPerUom": qty, "MaterialBarcode": [{"Barcode": b, "Description": ""} for b in barcodes]}],
+        }
+
+    class Wms(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *_a) -> None:
+            return None
+
+        def _send(self, status, body, cookies=()):
+            raw = json.dumps(body).encode() if not isinstance(body, bytes) else body
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json" if not isinstance(body, bytes) else "text/html")
+            self.send_header("Content-Length", str(len(raw)))
+            for c in cookies:
+                self.send_header("Set-Cookie", c)
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self):
+            self._send(200, b"<html></html>", cookies=["CSRF-TOKEN=tok; path=/"])
+
+        def do_POST(self):
+            n = int(self.headers.get("Content-Length") or 0)
+            body = json.loads(self.rfile.read(n) or b"{}")
+            if self.path == "/Account/Login":
+                return self._send(200, {}, cookies=[".AspNetAuth=s; path=/"])
+            if self.path == "/Services/Material/MasterRecord/List":
+                rows = []
+                for m in wms["materials"]:
+                    rows.append(m if wms["children"] else {"EntityId": m["EntityId"], "MaterialNumber": m["MaterialNumber"]})
+                return self._send(200, {"Entities": rows, "TotalCount": len(rows)})
+            if self.path == "/Services/Material/MasterRecord/Retrieve":
+                wms["retrieve_calls"] += 1
+                for m in wms["materials"]:
+                    if m["EntityId"] == body.get("EntityId"):
+                        return self._send(200, {"Entity": m})
+                return self._send(404, {"Error": {"Code": "NotFound", "Message": "Not found"}})
+            return self._send(404, {"Error": {"Code": "NotFound", "Message": "Not found"}})
+
+    broker = {"published": [], "acks": "accept", "clients": []}
+
+    def read_packet(sock):
+        head = sock.recv(1)
+        if not head:
+            return None
+        mult, length = 1, 0
+        while True:
+            b = sock.recv(1)
+            if not b:
+                return None
+            length += (b[0] & 127) * mult
+            if not b[0] & 128:
+                break
+            mult *= 128
+        data = b""
+        while len(data) < length:
+            chunk = sock.recv(length - len(data))
+            if not chunk:
+                return None
+            data += chunk
+        return head[0], data
+
+    def enc_len(n):
+        out = b""
+        while True:
+            d = n % 128
+            n //= 128
+            out += bytes([d | (128 if n else 0)])
+            if not n:
+                return out
+
+    def publish_packet(topic, payload):
+        t = topic.encode()
+        body = len(t).to_bytes(2, "big") + t + payload
+        return bytes([0x30]) + enc_len(len(body)) + body
+
+    class Broker(socketserver.BaseRequestHandler):
+        def handle(self):
+            sock = self.request
+            subs = []
+            while True:
+                try:
+                    pkt = read_packet(sock)
+                except OSError:
+                    return
+                if pkt is None:
+                    return
+                kind, data = pkt
+                ptype = kind >> 4
+                if ptype == 1:
+                    n = int.from_bytes(data[0:2], "big")
+                    flags = data[2 + n + 1]
+                    i = 2 + n + 1 + 1 + 2
+                    cid_len = int.from_bytes(data[i:i + 2], "big")
+                    broker["clients"].append(data[i + 2:i + 2 + cid_len].decode())
+                    sock.sendall(bytes([0x20, 0x02, 0x00, 0x00]))
+                elif ptype == 8:
+                    pid = data[:2]
+                    i = 2
+                    while i < len(data):
+                        tl = int.from_bytes(data[i:i + 2], "big")
+                        subs.append(data[i + 2:i + 2 + tl].decode())
+                        i += 2 + tl + 1
+                    sock.sendall(bytes([0x90, 0x03]) + pid + bytes([1]))
+                elif ptype == 3:
+                    qos = (kind >> 1) & 3
+                    tl = int.from_bytes(data[:2], "big")
+                    topic = data[2:2 + tl].decode()
+                    i = 2 + tl
+                    pid = None
+                    if qos:
+                        pid = data[i:i + 2]
+                        i += 2
+                    payload = data[i:]
+                    broker["published"].append({"topic": topic, "qos": qos, "retain": bool(kind & 1), "payload": json.loads(payload)})
+                    if pid:
+                        sock.sendall(bytes([0x40, 0x02]) + pid)
+                    if topic == "WMS/asm/master/barcode" and broker["acks"] != "none" and "WMS/asm/master/barcode/ack" in subs:
+                        pid_in = json.loads(payload).get("id")
+                        ack = {"id": pid_in, "result": 1 if broker["acks"] == "accept" else 0, "message": "" if broker["acks"] == "accept" else "bad list"}
+                        sock.sendall(publish_packet("WMS/asm/master/barcode/ack", json.dumps(ack).encode()))
+                elif ptype == 12:
+                    sock.sendall(bytes([0xD0, 0x00]))
+                elif ptype == 14:
+                    return
+
+    class ThreadedBroker(socketserver.ThreadingTCPServer):
+        allow_reuse_address = True
+        daemon_threads = True
+
+    wms_server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Wms)
+    threading.Thread(target=wms_server.serve_forever, daemon=True).start()
+    mqtt_server = ThreadedBroker(("127.0.0.1", 0), Broker)
+    threading.Thread(target=mqtt_server.serve_forever, daemon=True).start()
+    old_timeout = web.wms_sync.ACK_TIMEOUT
+    web.wms_sync.ACK_TIMEOUT = 1.0
+    conn = web.db.get_conn()
+    conn.execute("DELETE FROM mqtt_log WHERE topic = 'WMS/asm/master/barcode'")
+    conn.commit()
+    wave_published = len(waves.sender.published)
+    try:
+        client.put("/api/settings", json={
+            "wms_base_url": f"http://127.0.0.1:{wms_server.server_address[1]}",
+            "wms_username": "admin",
+            "wms_password": "pw",
+            "mqtt_host": "127.0.0.1",
+            "mqtt_port": mqtt_server.server_address[1],
+        })
+        latest = {"id": 181227, "syncType": "full", "barcodes": [
+            {"sku": "140140", "uom": "EA", "barcode": "7622202037634", "qtyPerUom": 1},
+            {"sku": "320001", "uom": "PK", "barcode": "9551003200001", "qtyPerUom": 1},
+            {"sku": "400004", "uom": "EA", "barcode": "9551004000004", "qtyPerUom": 1},
+        ]}
+        conn.execute(
+            "INSERT INTO mqtt_log (received_at, topic, qos, retain, payload_size, payload_text, payload_base64, truncated) VALUES (?, 'WMS/asm/master/barcode', 0, 0, 10, ?, 0, 0)",
+            (web.iso_now(), json.dumps(latest)),
+        )
+        conn.commit()
+        wms["materials"] = [
+            material(1, "140140", ["7622202037634"]),
+            material(2, "320009", ["9551003200001"], uom="EA"),
+            material(3, "500005", ["9551005000005", "9551005000006"]),
+        ]
+
+        # List includes the child rows.
+        preview = client.post("/api/wms/sync-now/preview")
+        p = preview.json()
+        check(
+            "sync preview from List with children",
+            preview.status_code == 200 and p["source"] == "List" and wms["retrieve_calls"] == 0
+            and p["payload"]["syncType"] == "full" and p["payload"]["id"] == 181228 and p["id_source"] == "latest WMS master id + 1"
+            and p["payload"]["barcodes"][0] == {"sku": "140140", "uom": "EA", "barcode": "7622202037634", "qtyPerUom": 1}
+            and len(p["payload"]["barcodes"]) == 4,
+            preview.text,
+        )
+        check(
+            "sync preview diff",
+            p["counts"]["added"] == 2 and p["counts"]["removed"] == 1 and p["counts"]["changed"] == 1 and p["counts"]["unchanged"] == 1
+            and p["removed"][0]["barcode"] == "9551004000004" and p["needs_removal_confirm"] is True
+            and p["warning"] == "This replaces the ASM's barcode list with what the WMS has now.",
+            preview.text,
+        )
+        check("sync preview publishes nothing", broker["published"] == [])
+
+        # List without children falls back to Retrieve per material.
+        wms["children"] = False
+        fallback = client.post("/api/wms/sync-now/preview").json()
+        check(
+            "sync preview Retrieve fallback",
+            fallback["source"] == "Retrieve" and wms["retrieve_calls"] == 3 and fallback["payload"]["barcodes"] == p["payload"]["barcodes"],
+            str(fallback),
+        )
+
+        refused = client.post("/api/wms/sync-now", json={})
+        check("sync removals need confirmation", refused.status_code == 409 and "removed" in refused.json()["detail"] and broker["published"] == [], refused.text)
+
+        sent = client.post("/api/wms/sync-now", json={"confirm_removals": True})
+        pubs = [x for x in broker["published"] if x["topic"] == "WMS/asm/master/barcode"]
+        check("sync sent and accepted", sent.status_code == 200 and sent.json()["result"] == "accepted", sent.text)
+        check(
+            "sync publish matches the WMS payload shape, QoS 1, not retained",
+            len(pubs) == 1 and pubs[0]["qos"] == 1 and pubs[0]["retain"] is False
+            and pubs[0]["payload"]["syncType"] == "full" and pubs[0]["payload"]["id"] == 181228
+            and pubs[0]["payload"]["barcodes"] == p["payload"]["barcodes"],
+            str(pubs),
+        )
+        check("sync client id is unique and its own", broker["clients"] and broker["clients"][-1].startswith("utm-console-sync-"), str(broker["clients"]))
+        hist = client.get("/api/wms/sync-now/history").json()["history"]
+        check("sync saved", hist and hist[0]["result"] == "accepted" and hist[0]["barcode_count"] == 4 and hist[0]["removed"] == 1, str(hist))
+
+        broker["acks"] = "reject"
+        rejected = client.post("/api/wms/sync-now", json={"confirm_removals": True}).json()
+        check("sync rejected by the ASM", rejected["result"] == "rejected" and "bad list" in rejected["message"], str(rejected))
+        broker["acks"] = "none"
+        silent = client.post("/api/wms/sync-now", json={"confirm_removals": True}).json()
+        check("sync no ack", silent["result"] == "no_reply", str(silent))
+        broker["acks"] = "accept"
+
+        # No removals: no extra confirmation needed.
+        wms["children"] = True
+        latest2 = {"id": 181230, "syncType": "full", "barcodes": [{"sku": "140140", "uom": "EA", "barcode": "7622202037634", "qtyPerUom": 1}]}
+        conn.execute(
+            "INSERT INTO mqtt_log (received_at, topic, qos, retain, payload_size, payload_text, payload_base64, truncated) VALUES (?, 'WMS/asm/master/barcode', 0, 0, 10, ?, 0, 0)",
+            (web.iso_now(), json.dumps(latest2)),
+        )
+        conn.commit()
+        ok = client.post("/api/wms/sync-now", json={})
+        check("sync without removals needs no tick", ok.status_code == 200 and ok.json()["result"] == "accepted" and ok.json()["payload"]["id"] == 181231, ok.text)
+
+        # Zero barcodes: refuse and publish nothing.
+        before = len(broker["published"])
+        wms["materials"] = [material(9, "600006", [])]
+        zero = client.post("/api/wms/sync-now", json={"confirm_removals": True})
+        check("sync refuses zero barcodes", zero.status_code == 409 and "no barcodes" in zero.json()["detail"] and len(broker["published"]) == before, zero.text)
+        wms["materials"] = []
+        empty = client.post("/api/wms/sync-now/preview")
+        check("sync refuses an empty WMS list", empty.status_code == 502 and len(broker["published"]) == before, empty.text)
+
+        # No logged master: epoch id.
+        conn.execute("DELETE FROM mqtt_log WHERE topic = 'WMS/asm/master/barcode'")
+        conn.commit()
+        wms["materials"] = [material(1, "140140", ["7622202037634"])]
+        epoch = client.post("/api/wms/sync-now/preview").json()
+        check("sync id falls back to epoch", epoch["id_source"] == "epoch milliseconds" and epoch["payload"]["id"] > 1_600_000_000_000 and epoch["latest"] is None, str(epoch))
+        check("sync now leaves waves alone", len(waves.sender.published) == wave_published)
+        src = (ROOT / "web" / "backend" / "wms_sync.py").read_text()
+        check("sync publishes only the master topic", src.count("client.publish(") == 1 and "MASTER_TOPIC, body" in src)
+    finally:
+        web.wms_sync.ACK_TIMEOUT = old_timeout
+        wms_server.shutdown()
+        mqtt_server.shutdown()
 
 
 def verify_pi() -> None:
