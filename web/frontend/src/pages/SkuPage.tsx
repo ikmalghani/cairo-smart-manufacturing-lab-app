@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Link2 } from "lucide-react";
 import { Link, useOutletContext } from "react-router-dom";
 import {
@@ -8,10 +8,10 @@ import {
   deleteSku,
   exportSkus,
   importSkus,
+  getAsmCode,
   getWmsStatus,
   listSkus,
   previewWmsMatch,
-  syncSkus,
   updateSku,
 } from "../api";
 import { CreateInWmsDialog, WmsBadges } from "../components/CreateInWmsDialog";
@@ -90,7 +90,9 @@ export function SkuPage() {
   const [editing, setEditing] = useState<Sku | null>(null);
   const [form, setForm] = useState(EMPTY);
   const [confirming, setConfirming] = useState(false);
-  const [syncText, setSyncText] = useState("");
+  const [asmHint, setAsmHint] = useState("");
+  const asmTyped = useRef(false);
+  const asmAuto = useRef("");
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [wmsFor, setWmsFor] = useState<Sku | null>(null);
@@ -134,6 +136,9 @@ export function SkuPage() {
   function openNew() {
     setEditing(null);
     setForm(EMPTY);
+    asmTyped.current = false;
+    asmAuto.current = "";
+    setAsmHint("");
     setConfirming(false);
     setOpen(true);
   }
@@ -148,9 +153,44 @@ export function SkuPage() {
       asm_sku: row.asm_sku || "",
       asm_description: row.asm_description || "",
     });
+    asmTyped.current = Boolean(row.asm_sku);
+    asmAuto.current = "";
+    setAsmHint("");
     setConfirming(false);
     setOpen(true);
   }
+
+  // Suggest the ASM SKU from the barcode unless the user typed one.
+  useEffect(() => {
+    if (!open) return;
+    const barcode = form.barcode.trim();
+    if (!barcode) {
+      setAsmHint("");
+      return;
+    }
+    let stale = false;
+    const id = window.setTimeout(() => {
+      getAsmCode(barcode)
+        .then((suggestion) => {
+          if (stale) return;
+          setAsmHint(suggestion.hint);
+          if (asmTyped.current) return;
+          setForm((current) => {
+            if (current.barcode.trim() !== barcode) return current;
+            if (current.asm_sku && current.asm_sku !== asmAuto.current) return current;
+            asmAuto.current = suggestion.asm_sku;
+            return { ...current, asm_sku: suggestion.asm_sku };
+          });
+        })
+        .catch(() => {
+          if (!stale) setAsmHint("");
+        });
+    }, 300);
+    return () => {
+      stale = true;
+      window.clearTimeout(id);
+    };
+  }, [open, form.barcode]);
 
   async function onSave() {
     setError(null);
@@ -230,17 +270,6 @@ export function SkuPage() {
     }
   }
 
-  async function onSync() {
-    setError(null);
-    try {
-      const result = await syncSkus();
-      setSyncText(JSON.stringify(result.payload, null, 2));
-      setNotice(result.detail || "Master sync published");
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Sync failed");
-    }
-  }
-
   useEffect(() => {
     function onKey(event: KeyboardEvent) {
       if (event.key === "Escape") setOpen(false);
@@ -275,9 +304,6 @@ export function SkuPage() {
             onChange={(event) => onImport(event.target.files?.[0])}
           />
         </label>
-        <Button type="button" tone="quiet" onClick={onSync} disabled={!status?.pi_online}>
-          Sync with Pi / WMS master
-        </Button>
         <Button type="button" tone="quiet" className="inline-flex items-center gap-2" onClick={onMatchPreview}>
           <Link2 size={16} strokeWidth={1.5} />
           Match from WMS
@@ -490,11 +516,6 @@ export function SkuPage() {
           }}
         />
       ) : null}
-      {syncText ? (
-        <pre className="num max-h-48 overflow-auto rounded-[12px] border border-[rgba(237,237,237,0.08)] bg-card p-4 text-[12px] text-secondary">
-          {syncText}
-        </pre>
-      ) : null}
 
       {open ? (
         <div className="fixed inset-0 z-20 flex justify-end bg-[rgba(0,0,0,0.45)]">
@@ -521,8 +542,15 @@ export function SkuPage() {
                 ))}
               </SelectInput>
             </Field>
-            <Field label="ASM SKU" hint="WMS code such as 140140. The vision label is not a wave SKU.">
-              <TextInput className="num" value={form.asm_sku} onChange={(event) => setForm({ ...form, asm_sku: event.target.value })} />
+            <Field label="ASM SKU" hint={asmHint || "WMS code such as 140140. The vision label is not a wave SKU."}>
+              <TextInput
+                className="num"
+                value={form.asm_sku}
+                onChange={(event) => {
+                  asmTyped.current = event.target.value !== "";
+                  setForm({ ...form, asm_sku: event.target.value });
+                }}
+              />
             </Field>
             <Field label="ASM description">
               <TextInput value={form.asm_description} onChange={(event) => setForm({ ...form, asm_description: event.target.value })} />

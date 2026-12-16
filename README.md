@@ -100,7 +100,7 @@ The page polls the Pi every few seconds. It shows connected or not connected, th
 
 **Push config to Pi** sends the broker host, port, username, and password, the five topics, the identify delay, the worker URL, confidence, timeout, the selected model name, and the SKU list from the console database. The console and the Pi each hash that payload. The Pi stores the hash with the config it accepted and reports it on `/api/capabilities`. The page then reads **Up to date (pushed …)** or **Not pushed: changes since …** with the sections that differ (`SKU list changed`, `Broker settings changed`, and so on). If the agent has no saved config file, it reads **Not pushed: Pi config was lost**. The MQTT password is part of the hash and is never returned by the API.
 
-Editing or importing SKUs marks the push state not pushed. Nothing is sent until you push. Do not use **Sync with Pi / WMS master** while vision-identify or the WMS is live on the same broker: that button publishes a full barcode sync on `WMS/asm/master/barcode`.
+Editing or importing SKUs marks the push state not pushed. Nothing is sent until you push.
 
 ## MQTT log
 

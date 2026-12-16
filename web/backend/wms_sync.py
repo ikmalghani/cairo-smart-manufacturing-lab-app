@@ -388,6 +388,86 @@ def build_plan() -> dict:
     }
 
 
+def suggest_asm_code(barcode: str, entries: list[dict] | None) -> dict:
+    """Suggest the ASM SKU code for a barcode.
+
+    Returns {asm_sku, source, hint, rule_confirmed}. source is master, wms, not_in_wms, unknown or no_barcode.
+    entries is the live WMS item list from fetch_barcodes, or None when the WMS could not be read.
+    Reuses assign_codes, so the id rule is the one confirmed against the latest master.
+    """
+    barcode = (barcode or "").strip()
+    if not barcode:
+        return {"asm_sku": "", "source": "no_barcode", "hint": "", "rule_confirmed": False}
+    latest, old = _latest_master_full()
+    for item in old:
+        if item["barcode"] == barcode and item["sku"]:
+            return {
+                "asm_sku": item["sku"],
+                "source": "master",
+                "hint": "From the latest WMS sync in the MQTT log.",
+                "rule_confirmed": True,
+            }
+    if entries is None:
+        return {
+            "asm_sku": "",
+            "source": "unknown",
+            "hint": "The WMS could not be checked, so the ASM SKU was not filled in.",
+            "rule_confirmed": False,
+        }
+    if not any(e["barcode"] == barcode for e in entries):
+        return {"asm_sku": "", "source": "not_in_wms", "hint": "Filled in after Create in WMS", "rule_confirmed": False}
+    work = [dict(e) for e in entries]
+    codes = assign_codes(work, latest, old)
+    found = next(e for e in work if e["barcode"] == barcode)
+    if found.get("code_source") == "derived" and found["sku"]:
+        return {
+            "asm_sku": found["sku"],
+            "source": "wms",
+            "hint": "Worked out from the WMS id: " + found["code_note"].replace("new code (", "").rstrip(")") + ".",
+            "rule_confirmed": True,
+        }
+    return {
+        "asm_sku": "",
+        "source": "unknown",
+        "hint": "In the WMS, but the ASM code could not be worked out. " + codes["text"],
+        "rule_confirmed": False,
+    }
+
+
+def code_after_create(barcode: str, entity_id: int, entries: list[dict] | None) -> str:
+    """ASM code for a product just created in the WMS.
+
+    The master code if the latest master already lists the barcode. Otherwise EntityId x 10010, but only when the
+    material id rule is confirmed against the latest master (checked with assign_codes). Empty when unknown.
+    """
+    latest, old = _latest_master_full()
+    for item in old:
+        if item["barcode"] == barcode and item["sku"]:
+            return item["sku"]
+    if entries is None or latest is None:
+        return ""
+    work = [dict(e) for e in entries]
+    # Make sure the new material is present so the rule is judged with it.
+    if not any(e["barcode"] == barcode for e in work):
+        work.append(
+            {
+                "sku": "",
+                "name": "",
+                "uom": "EA",
+                "barcode": barcode,
+                "qtyPerUom": 1,
+                "material_id": entity_id,
+                "sku_id": None,
+                "uom_missing": True,
+                "qty_missing": True,
+            }
+        )
+    codes = assign_codes(work, latest, old)
+    if codes["rule"] != "material":
+        return ""
+    return str(int(entity_id) * CODE_FACTOR)
+
+
 def ensure_table() -> None:
     conn = db.get_conn()
     conn.execute(

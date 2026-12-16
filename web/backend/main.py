@@ -1265,7 +1265,13 @@ def sku_wms_status(refresh: bool = False) -> dict:
             by_barcode = {}
             for entry in data["entries"]:
                 by_barcode.setdefault(entry["barcode"], entry.get("material_id"))
-            fetched = {"checked": True, "reason": None, "by_barcode": by_barcode, "source": data["source"]}
+            fetched = {
+                "checked": True,
+                "reason": None,
+                "by_barcode": by_barcode,
+                "source": data["source"],
+                "entries": data["entries"],
+            }
         except wms_sync.SyncError as exc:
             fetched = {"checked": False, "reason": exc.message, "by_barcode": {}, "source": None}
         except Exception as exc:  # noqa: BLE001
@@ -1308,6 +1314,45 @@ def sku_wms_status(refresh: bool = False) -> dict:
         "master_logged": master_logged,
         "rows": rows,
     }
+
+
+def _live_wms_entries() -> list | None:
+    """The live WMS item list, from the WMS status cache when fresh. None when the WMS cannot be read."""
+    settings = db.get_settings()
+    key = (settings.get("wms_base_url"), settings.get("wms_username"), settings.get("wms_password"))
+    with _wms_status_lock:
+        cached = _wms_status_cache
+        if cached["result"] is not None and cached["key"] == key and time.monotonic() - cached["at"] < WMS_STATUS_TTL:
+            return cached["result"].get("entries")
+    try:
+        data = wms_sync.fetch_barcodes(settings)
+    except Exception:  # noqa: BLE001
+        return None
+    by_barcode = {}
+    for entry in data["entries"]:
+        by_barcode.setdefault(entry["barcode"], entry.get("material_id"))
+    with _wms_status_lock:
+        _wms_status_cache.update(
+            {
+                "at": time.monotonic(),
+                "key": key,
+                "result": {"checked": True, "reason": None, "by_barcode": by_barcode, "source": data["source"], "entries": data["entries"]},
+            }
+        )
+    return data["entries"]
+
+
+@app.get("/api/skus/asm-code")
+def sku_asm_code(barcode: str = "") -> dict:
+    """Suggested ASM SKU code for a barcode, from the latest WMS master or the live WMS list. Reads only."""
+    barcode = barcode.strip()
+    entries = None
+    suggestion = wms_sync.suggest_asm_code(barcode, None)
+    if suggestion["source"] == "unknown" and barcode:
+        # Not in the master: look in the live WMS list.
+        entries = _live_wms_entries()
+        suggestion = wms_sync.suggest_asm_code(barcode, entries)
+    return {"barcode": barcode, **suggestion}
 
 
 def _wms_fail(exc: wms_client.WmsError) -> HTTPException:
@@ -1405,18 +1450,15 @@ def create_in_wms(sku_id: int, body: WmsCreateIn | None = None) -> dict:
     if not isinstance(entity, int) or isinstance(entity, bool):
         raise HTTPException(502, "The WMS did not return an EntityId, so the product may not have been created")
     fields = plan["fields"]
-    # The entered WMS SKU code becomes the WMS Sku, which is a name. The ASM code is the numeric code the WMS master
-    # assigns, so asm_sku is only set here when the latest master already lists this barcode. Otherwise it is left as it
-    # is, and Match from WMS fills it from the master once the barcode appears there.
-    master_code = None
-    try:
-        _source, master_entries = wms_match.latest_master()
-        master_code = next((e["asm_sku"] for e in master_entries if e["barcode"] == fields["barcode"] and e["asm_sku"]), None)
-    except wms_match.NoMasterList:
-        master_code = None
+    # The entered WMS SKU code becomes the WMS Sku, which is a name. The ASM code is the numeric code: the latest
+    # master's code if the barcode is listed there, otherwise EntityId x 10010 when the material id rule is confirmed.
+    # An ASM SKU the user already saved is never overwritten.
+    code = wms_sync.code_after_create(fields["barcode"], entity, _live_wms_entries())
+    with _wms_status_lock:
+        _wms_status_cache.update({"at": 0.0, "key": None, "result": None})
     conn = db.get_conn()
-    if master_code:
-        conn.execute("UPDATE skus SET asm_sku = ? WHERE id = ?", (master_code, sku_id))
+    if code:
+        conn.execute("UPDATE skus SET asm_sku = ? WHERE id = ? AND (asm_sku IS NULL OR asm_sku = '')", (code, sku_id))
     conn.execute(
         """
         UPDATE skus SET uom = ?, asm_description = ?, wms_entity_id = ?, wms_created_at = ?, updated_at = ?
@@ -1741,26 +1783,6 @@ def wave_copy(wave_id: int) -> dict:
     if draft is None:
         raise HTTPException(404, "Wave was not found")
     return draft
-
-
-@app.post("/api/skus/sync")
-def sync_skus() -> dict:
-    settings = db.get_settings()
-    payload = _master_payload()
-    try:
-        response = httpx.post(
-            f"{pi_base(settings)}/api/master/sync",
-            headers=pi_headers(settings),
-            json=payload,
-            timeout=5,
-        )
-        response.raise_for_status()
-        remote = response.json()
-    except Exception as exc:  # noqa: BLE001
-        raise _translate(exc, settings) from exc
-    if not remote.get("mqtt_published"):
-        raise HTTPException(503, "MQTT broker not reachable")
-    return {"ok": True, "payload": payload, "broker": remote, "detail": "Master sync published"}
 
 
 @app.get("/api/samples")

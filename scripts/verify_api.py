@@ -82,8 +82,6 @@ def verify_web() -> None:
         imported = client.post("/api/skus/import", files={"file": ("skus.json", blob, "application/json")})
         check("sku import", imported.status_code == 200 and imported.json()["upserted"] == 1)
 
-        synced = client.post("/api/skus/sync")
-        check("sku sync", synced.status_code == 503 and "Pi agent not found" in synced.json()["detail"], synced.text)
 
         mode = client.post("/api/mode", json={"mode": "responder"})
         check("mode needs pi", mode.status_code == 503 and "Pi agent not found" in mode.json()["detail"])
@@ -1312,6 +1310,28 @@ def verify_wms_status(client, web) -> None:
         check("wms status is cached", wms["lists"] == lists, f"{lists} -> {wms['lists']}")
         client.get("/api/skus/wms-status?refresh=true")
         check("wms status refresh reads again", wms["lists"] == lists + 1)
+
+        # ASM code suggestion for the Add/Edit dialog.
+        conn.execute("DELETE FROM mqtt_log WHERE topic = 'WMS/asm/master/barcode'")
+        conn.execute(
+            "INSERT INTO mqtt_log (received_at, topic, qos, retain, payload_size, payload_text, payload_base64, truncated) VALUES (?, 'WMS/asm/master/barcode', 0, 0, 10, ?, 0, 0)",
+            (web.iso_now(), json.dumps({"id": 6, "syncType": "full", "barcodes": [{"sku": "130130", "uom": "EA", "barcode": "4987072048511", "qtyPerUom": 1}]})),
+        )
+        conn.commit()
+        materials.append({"EntityId": 21, "MaterialSku": [{"Sku": "New one", "UomCode": "EA", "QtyPerUom": 1, "MaterialBarcode": [{"Barcode": "9551002100021"}]}]})
+        web.main_cache = None
+        web._wms_status_cache.update({"at": 0.0, "key": None, "result": None})
+        master = client.get("/api/skus/asm-code", params={"barcode": "4987072048511"}).json()
+        check("asm code from the latest master", master["asm_sku"] == "130130" and master["source"] == "master", str(master))
+        derived = client.get("/api/skus/asm-code", params={"barcode": "9551002100021"}).json()
+        check("asm code worked out from the WMS id", derived["asm_sku"] == "210210" and derived["source"] == "wms" and "21" in derived["hint"], str(derived))
+        absent = client.get("/api/skus/asm-code", params={"barcode": "9551000000009"}).json()
+        check("asm code not in WMS", absent["asm_sku"] == "" and absent["hint"] == "Filled in after Create in WMS", str(absent))
+
+        # Manual ASM SKU on Add product is stored and listed.
+        made = client.post("/api/skus", json={"sku": "manual_asm", "name": "Manual", "barcode": "9551000000123", "uom": "EA", "asm_sku": "200200"})
+        listed = next(r for r in client.get("/api/skus").json()["skus"] if r["sku"] == "manual_asm")
+        check("manual asm sku kept on add", made.status_code == 200 and made.json()["asm_sku"] == "200200" and listed["asm_sku"] == "200200", str(listed))
 
         # WMS unreachable or failing: fall back to stored ids, unknown items are not checked.
         wms["down"] = True

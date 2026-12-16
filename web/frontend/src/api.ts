@@ -75,8 +75,6 @@ export const importSkus = (file: File) => {
   body.append("file", file);
   return request<{ ok: boolean; upserted: number }>("/api/skus/import", { method: "POST", body });
 };
-export const syncSkus = () =>
-  request<{ ok: boolean; payload: unknown; detail?: string }>("/api/skus/sync", { method: "POST" });
 export const previewWmsMatch = () => request<WmsMatchPreview>("/api/skus/wms-match");
 export const applyWmsMatch = () => request<WmsMatchPreview>("/api/skus/wms-match/apply", { method: "POST" });
 export const waveDefaults = () => request<WaveStatus>("/api/waves/defaults");
@@ -183,3 +181,6 @@ export type WmsStatusRow = {
 };
 export type WmsStatus = { checked: boolean; reason: string | null; master_logged: boolean; rows: WmsStatusRow[] };
 export const getWmsStatus = (refresh = false) => request<WmsStatus>("/api/skus/wms-status" + (refresh ? "?refresh=true" : ""));
+
+export type AsmCodeSuggestion = { barcode: string; asm_sku: string; source: "master" | "wms" | "not_in_wms" | "unknown" | "no_barcode"; hint: string; rule_confirmed: boolean };
+export const getAsmCode = (barcode: string) => request<AsmCodeSuggestion>("/api/skus/asm-code?barcode=" + encodeURIComponent(barcode));
