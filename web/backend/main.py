@@ -1276,6 +1276,7 @@ def sku_wms_status(refresh: bool = False) -> dict:
             fetched = {"checked": False, "reason": exc.message, "by_barcode": {}, "source": None}
         except Exception as exc:  # noqa: BLE001
             fetched = {"checked": False, "reason": f"The WMS could not be read ({type(exc).__name__})", "by_barcode": {}, "source": None}
+        fetched["checked_at"] = datetime.now().astimezone().isoformat(timespec="seconds")
         if fetched["checked"]:
             with _wms_status_lock:
                 _wms_status_cache.update({"at": time.monotonic(), "key": key, "result": fetched})
@@ -1313,6 +1314,7 @@ def sku_wms_status(refresh: bool = False) -> dict:
         "reason": fetched["reason"],
         "source": fetched["source"],
         "master_logged": master_logged,
+        "checked_at": fetched.get("checked_at"),
         "rows": rows,
         **comparison,
     }
@@ -1352,7 +1354,8 @@ def _three_way(rows: list[dict], fetched: dict, codes: dict, master_logged: bool
         in_asm = bool(item["in_asm_list"])
         in_wms = bool(item["in_wms"])
         if wms_checked and not in_wms and not in_asm:
-            item.update({"notes": ["Only in the app"], "fixes": ["create"], "group": "only_in_app"})
+            only_notes = ["Only in the app"] + (["Shares barcode with " + ", ".join(item["shared_with"])] if item["shared_with"] else [])
+            item.update({"notes": only_notes, "fixes": ["create"], "group": "only_in_app"})
             summary["only_in_app"] += 1
             continue
         if not wms_checked and not in_asm and item["state"] != "in_wms":
@@ -1364,9 +1367,10 @@ def _three_way(rows: list[dict], fetched: dict, codes: dict, master_logged: bool
             if wms_code and app_code != wms_code:
                 notes.append(f"ASM code differs: app {app_code or 'empty'}, WMS {wms_code}")
                 fixes.append("pull")
-            wms_desc = (wms_entry.get("name") or "").strip()
-            if wms_desc and app_desc and app_desc != wms_desc:
-                notes.append(f"Description differs: app {app_desc}, WMS {wms_desc}")
+            wms_desc = (wms_entry.get("description") or "").strip()
+            if wms_desc and app_desc != wms_desc:
+                label = wms_entry.get("description_field") or "WMS description"
+                notes.append(f"Description differs: app description {app_desc or 'empty'}, {label} {wms_desc}")
                 if "pull" not in fixes:
                     fixes.append("pull")
             if not in_asm:
@@ -1385,7 +1389,9 @@ def _three_way(rows: list[dict], fetched: dict, codes: dict, master_logged: bool
             notes.append("In the ASM list but not in the WMS")
         if not in_asm and not wms_checked and item["state"] != "in_wms":
             pass
-        group = "differences" if notes else "in_sync"
+        if item["shared_with"]:
+            notes.append("Shares barcode with " + ", ".join(item["shared_with"]))
+        group = "differences" if any(not n.startswith("Shares barcode") for n in notes) else "in_sync"
         summary[group] += 1
         item.update({"notes": notes, "fixes": fixes, "group": group})
     only_wms = []

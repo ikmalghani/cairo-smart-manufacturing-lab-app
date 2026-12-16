@@ -287,6 +287,7 @@ export function SkuPage() {
       const applied = result.applied ?? 0;
       setMatch(result);
       await reload();
+      loadWmsStatus(true);
       setNotice(applied === 1 ? "Pulled 1 product from WMS" : `Pulled ${applied} products from WMS`);
     } catch (err) {
       setMatchError(err instanceof Error ? err.message : "Could not apply the match");
@@ -372,12 +373,14 @@ export function SkuPage() {
             </Button>
           </div>
           <p className="text-[13px] text-secondary">
-            Copies the ASM SKU and UOM from the newest WMS barcode list in the MQTT log, matched by barcode. An empty ASM
-            description is filled from logged WMS waves. Labels, names, barcodes, samples and models are not changed, and
+            Copies the ASM SKU, UOM and description from the live WMS item list, matched by barcode. The ASM SKU keeps the
+            code from the latest WMS master when the barcode is listed there. Labels, names, barcodes, samples and models are not changed, and
             nothing is published.
           </p>
           {matchBusy && !match ? <p className="text-[13px] text-secondary">Reading the MQTT log…</p> : null}
           {matchError ? <Notice tone="err">{matchError}</Notice> : null}
+          {match?.note ? <Notice tone="err">{match.note}</Notice> : null}
+          {match?.available && match.live_wms ? <p className="text-[13px] text-secondary">Descriptions come from the live WMS (WMS SKU description, or the WMS material description).</p> : null}
           {match && !match.available ? <Notice tone="err">{match.detail || "No WMS barcode list in the MQTT log yet"}</Notice> : null}
           {match?.available && match.source ? (
             <>
@@ -486,6 +489,11 @@ export function SkuPage() {
           <button type="button" className="press underline hover:text-ink" onClick={() => loadWmsStatus(true)}>
             Check again
           </button>
+        </p>
+      ) : null}
+      {wmsStatus?.checked_at ? (
+        <p className="text-[13px] text-muted">
+          Checked at <span className="num">{new Date(wmsStatus.checked_at).toLocaleTimeString("en-GB", { hour12: false })}</span>
         </p>
       ) : null}
       {wmsStatus?.summary ? (

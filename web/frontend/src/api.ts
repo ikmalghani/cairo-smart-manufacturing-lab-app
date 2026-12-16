@@ -191,6 +191,7 @@ export type WmsStatusRow = {
 export type OutsideItem = { barcode: string; name?: string; code: string; wms_entity_id?: number | null; in_asm_list?: boolean };
 export type WmsStatus = {
   checked: boolean;
+  checked_at?: string | null;
   reason: string | null;
   master_logged: boolean;
   rows: WmsStatusRow[];

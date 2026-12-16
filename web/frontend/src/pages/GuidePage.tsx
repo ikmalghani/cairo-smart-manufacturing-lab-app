@@ -190,7 +190,7 @@ const SECTIONS: Section[] = [
         title: "Pull from WMS",
         steps: [
           <>Press <B>Pull from WMS</B>.</>,
-          <>It copies the ASM SKU and UOM from the newest WMS barcode list in the MQTT log, matched by barcode. An empty ASM description is filled from logged WMS waves.</>,
+          <>It copies the ASM SKU, UOM and description from the live WMS item list, matched by barcode. The ASM SKU keeps the code from the latest WMS master when the barcode is listed there. If the WMS cannot be read, it uses the latest WMS master in the MQTT log and says so.</>,
           <>The preview shows each change from the current value to the new one, WMS barcodes not in the app, and app products with no WMS match.</>,
           <>Press <B>Apply</B>. It changes only the app: labels, names, barcodes, samples and models are not changed, and nothing is published.</>,
           <>If it says <B>No WMS barcode list in the MQTT log yet</B>, no sync has been logged yet.</>,

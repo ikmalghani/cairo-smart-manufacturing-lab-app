@@ -171,6 +171,11 @@ def _entries_from_materials(materials: list) -> tuple[list[dict], int]:
                 continue
             # The WMS "Sku" field is a name, not the numeric ASM code, so it is kept only for display.
             name = _text(_get(sku, "Sku"))
+            # The description is the SKU's own Description, else the material's MaterialDescription. Never the Sku name.
+            sku_description = _text(_get(sku, "Description"))
+            material_description = _text(_get(material, "MaterialDescription"))
+            description = sku_description or material_description
+            description_field = "WMS SKU description" if sku_description else ("WMS material description" if material_description else "")
             material_id = _int(_get(material, "EntityId", "Id", "ID", "MaterialId"))
             sku_id = _int(_get(sku, "Id", "ID", "MaterialSkuId", "EntityId"))
             uom_raw = _text(_get(sku, "UomCode"))
@@ -193,6 +198,14 @@ def _entries_from_materials(materials: list) -> tuple[list[dict], int]:
                     {
                         "sku": "",
                         "name": name,
+                        "description": description,
+                        "description_field": description_field,
+                        "raw_fields": {
+                            "Sku": name,
+                            "Description": sku_description,
+                            "MaterialDescription": material_description,
+                            "MaterialNumber": _text(_get(material, "MaterialNumber")),
+                        },
                         "uom": uom,
                         "barcode": barcode,
                         "qtyPerUom": qty,
@@ -225,28 +238,41 @@ def fetch_barcodes(settings: dict) -> dict:
                 break
         if not materials:
             raise SyncError(502, "The WMS material list is empty, so nothing was read")
-        entries, missing = _entries_from_materials(materials)
-        source = "List"
-        if missing:
-            # The List response left out the child SKU and barcode rows. Read each material on its own.
-            source = "Retrieve"
-            entries = []
-            detailed: list = []
-            for material in materials:
-                if not isinstance(material, dict):
-                    continue
-                entity_id = _get(material, "EntityId", "Id", "ID", "MaterialId")
-                if entity_id is None:
-                    raise SyncError(502, "The WMS material list has no ids, so its barcodes cannot be read")
-                answer = session.call(RETRIEVE_PATH, {"EntityId": entity_id})
-                entity = answer.get("Entity")
-                entity = dict(entity) if isinstance(entity, dict) else dict(answer)
-                if _get(entity, "EntityId", "Id", "ID", "MaterialId") is None:
-                    entity["EntityId"] = entity_id
-                detailed.append(entity)
-            entries, still_missing = _entries_from_materials(detailed)
-            if still_missing == len(detailed):
-                raise SyncError(502, "The WMS did not return the SKU and barcode rows of its materials")
+        # Always read each material with Retrieve. The List answer can leave out the child rows, and its child rows
+        # may carry older or shorter text than the material's own record. If a Retrieve fails, the List row is kept.
+        source = "Retrieve"
+        detailed: list = []
+        retrieve_failed = 0
+        for material in materials:
+            if not isinstance(material, dict):
+                continue
+            entity_id = _get(material, "EntityId", "Id", "ID", "MaterialId")
+            entity = None
+            if entity_id is not None:
+                try:
+                    answer = session.call(RETRIEVE_PATH, {"EntityId": entity_id})
+                    entity = answer.get("Entity")
+                    entity = dict(entity) if isinstance(entity, dict) else dict(answer)
+                except wms_client.WmsError:
+                    entity = None
+            if entity is None or _children(entity) is None:
+                retrieve_failed += 1
+                entity = dict(material)
+            if entity_id is not None and _get(entity, "EntityId", "Id", "ID", "MaterialId") is None:
+                entity["EntityId"] = entity_id
+            if not _text(_get(entity, "MaterialDescription")):
+                listed = _text(_get(material, "MaterialDescription"))
+                if listed:
+                    entity["MaterialDescription"] = listed
+            detailed.append(entity)
+        if retrieve_failed:
+            source = "List" if retrieve_failed == len(detailed) else "Retrieve (some from List)"
+        entries, still_missing = _entries_from_materials(detailed)
+        if detailed and still_missing == len(detailed):
+            raise SyncError(502, "The WMS did not return the SKU and barcode rows of its materials")
+        if log.isEnabledFor(logging.DEBUG):
+            for e in entries:
+                log.debug("WMS fields for barcode %s (material #%s, %s): %s", e["barcode"], e["material_id"], source, e.get("raw_fields"))
     except wms_client.WmsError as exc:
         raise SyncError(exc.status if exc.status in (400, 401, 503) else 502, exc.message) from exc
     return {"entries": entries, "materials": len(materials), "source": source}

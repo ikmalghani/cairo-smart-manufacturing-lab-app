@@ -281,6 +281,8 @@ export type WmsMatchPreview = {
   available: boolean;
   detail: string | null;
   source: { log_id: number; received_at: string; message_id: string | null; count: number } | null;
+  live_wms?: boolean;
+  note?: string | null;
   matched: WmsMatchRow[];
   not_in_app: { asm_sku: string; barcode: string; uom: string }[];
   unmatched_app: { id: number; sku: string; name: string; barcode: string; asm_sku: string }[];

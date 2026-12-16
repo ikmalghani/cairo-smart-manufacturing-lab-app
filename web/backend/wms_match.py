@@ -1,7 +1,8 @@
-"""Match the console SKU database against the WMS barcode list captured in the MQTT log.
+"""Pull from WMS: copy ASM SKU, UOM and description from the WMS into the console SKU database.
 
-Reads only the local SQLite database (mqtt_log and skus). Never publishes on MQTT
-and never calls the Pi.
+Reads the live WMS item list (List + Retrieve) for descriptions, UOM and new codes, and the latest WMS master
+in the MQTT log for codes of barcodes already listed. If the WMS cannot be read, falls back to the master only
+(plus logged wave descriptions for empty descriptions) and says so. Never publishes on MQTT and never calls the Pi.
 """
 
 from __future__ import annotations
@@ -94,10 +95,46 @@ def wave_descriptions() -> dict[str, str]:
     return found
 
 
+def _live_entries() -> tuple[list[dict] | None, str | None]:
+    import wms_sync
+
+    try:
+        data = wms_sync.fetch_barcodes(db.get_settings())
+    except wms_sync.SyncError as exc:
+        return None, exc.message
+    except Exception as exc:  # noqa: BLE001
+        return None, f"The WMS could not be read ({type(exc).__name__})"
+    entries = [dict(e) for e in data["entries"]]
+    latest, old = wms_sync._latest_master_full()
+    wms_sync.assign_codes(entries, latest, old)
+    return entries, None
+
+
 def build_preview() -> dict:
-    source, entries = latest_master()
-    by_barcode = {entry["barcode"]: entry for entry in entries}
-    descriptions = wave_descriptions()
+    try:
+        source, master = latest_master()
+    except NoMasterList:
+        source, master = None, []
+    master_by = {entry["barcode"]: entry for entry in master}
+    live, reason = _live_entries()
+    if live is None and source is None:
+        raise NoMasterList(NO_MASTER + ", and the WMS could not be read" + (f" ({reason})" if reason else ""))
+    descriptions = wave_descriptions() if live is None else {}
+    by_barcode: dict[str, dict] = {}
+    if live is not None:
+        for entry in live:
+            code = master_by.get(entry["barcode"], {}).get("asm_sku") or entry.get("sku") or ""
+            by_barcode[entry["barcode"]] = {
+                "asm_sku": code,
+                "uom": entry.get("uom") or "",
+                "description": entry.get("description") or "",
+                "description_field": entry.get("description_field") or "",
+            }
+        for barcode, entry in master_by.items():
+            by_barcode.setdefault(barcode, {"asm_sku": entry["asm_sku"], "uom": entry["uom"], "description": "", "description_field": ""})
+    else:
+        for barcode, entry in master_by.items():
+            by_barcode[barcode] = {"asm_sku": entry["asm_sku"], "uom": entry["uom"], "description": "", "description_field": ""}
     conn = db.get_conn()
     app_rows = [dict(row) for row in conn.execute("SELECT * FROM skus ORDER BY sku")]
     matched: list[dict] = []
@@ -118,8 +155,13 @@ def build_preview() -> dict:
         proposed_asm = entry["asm_sku"] or current_asm
         proposed_uom = entry["uom"] or current_uom
         proposed_desc = current_desc
-        if not current_desc.strip():
+        desc_field = entry["description_field"]
+        if live is not None:
+            if entry["description"]:
+                proposed_desc = entry["description"]
+        elif not current_desc.strip():
             proposed_desc = descriptions.get(proposed_asm, "") if proposed_asm else ""
+            desc_field = "logged WMS wave" if proposed_desc else ""
         changes = {
             "asm_sku": proposed_asm != current_asm,
             "uom": proposed_uom != current_uom,
@@ -135,13 +177,19 @@ def build_preview() -> dict:
                 "proposed": {"asm_sku": proposed_asm, "uom": proposed_uom, "asm_description": proposed_desc},
                 "changes": changes,
                 "changed": any(changes.values()),
+                "description_field": desc_field,
             }
         )
-    not_in_app = [entry for entry in entries if entry["barcode"] not in used]
+    not_in_app = [{"asm_sku": e["asm_sku"], "barcode": b, "uom": e["uom"]} for b, e in by_barcode.items() if b not in used]
+    note = None
+    if live is None:
+        note = "The WMS could not be read" + (f" ({reason})" if reason else "") + ". Only the latest WMS master in the MQTT log was used, so descriptions come only from logged WMS waves and only fill empty ones."
     return {
         "available": True,
         "detail": None,
         "source": source,
+        "live_wms": live is not None,
+        "note": note,
         "matched": matched,
         "not_in_app": not_in_app,
         "unmatched_app": unmatched_app,
@@ -154,6 +202,8 @@ def unavailable(message: str) -> dict:
         "available": False,
         "detail": message,
         "source": None,
+        "live_wms": False,
+        "note": None,
         "matched": [],
         "not_in_app": [],
         "unmatched_app": [],

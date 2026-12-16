@@ -499,7 +499,7 @@ def verify_web() -> None:
             "wms match no master",
             none_yet.status_code == 200
             and none_yet.json()["available"] is False
-            and none_yet.json()["detail"] == "No WMS barcode list in the MQTT log yet"
+            and str(none_yet.json()["detail"]).startswith("No WMS barcode list in the MQTT log yet")
             and none_yet.json()["matched"] == [],
             none_yet.text,
         )
@@ -618,7 +618,7 @@ def verify_web() -> None:
         again = client.post("/api/skus/wms-match/apply").json()
         check("wms match idempotent", again["applied"] == 0 and again["change_count"] == 0)
         match_src = (ROOT / "web" / "backend" / "wms_match.py").read_text()
-        check("wms match local only", "publish(" not in match_src and "import mqtt" not in match_src and "httpx" not in match_src and "paho" not in match_src)
+        check("wms match publishes nothing itself", "publish(" not in match_src and "import mqtt" not in match_src and "paho" not in match_src)
 
         verify_wms(client, web, waves)
         verify_sync_now(client, web, waves)
@@ -1057,8 +1057,8 @@ def verify_sync_now(client, web, waves) -> None:
         preview = client.post("/api/wms/sync-now/preview")
         p = preview.json()
         check(
-            "sync preview from List with children",
-            preview.status_code == 200 and p["source"] == "List" and wms["retrieve_calls"] == 0
+            "sync preview reads each material with Retrieve",
+            preview.status_code == 200 and p["source"] == "Retrieve" and wms["retrieve_calls"] == 3
             and p["payload"]["syncType"] == "full" and p["payload"]["id"] == 181228 and p["id_source"] == "latest WMS master id + 1"
             and p["payload"]["barcodes"][0] == {"sku": "140140", "uom": "EA", "barcode": "7622202037634", "qtyPerUom": 1}
             and len(p["payload"]["barcodes"]) == 4,
@@ -1085,7 +1085,7 @@ def verify_sync_now(client, web, waves) -> None:
         fallback = client.post("/api/wms/sync-now/preview").json()
         check(
             "sync preview Retrieve fallback",
-            fallback["source"] == "Retrieve" and wms["retrieve_calls"] == 3 and fallback["payload"]["barcodes"] == p["payload"]["barcodes"],
+            fallback["source"] == "Retrieve" and wms["retrieve_calls"] == 6 and fallback["payload"]["barcodes"] == p["payload"]["barcodes"],
             str(fallback),
         )
 
@@ -1236,11 +1236,11 @@ def verify_wms_status(client, web) -> None:
     """SKU database WMS column: live check against a fake WMS that runs only inside this test."""
     import http.server
 
-    wms = {"down": False, "lists": 0, "deletes": [], "delete_fail": False, "already": False}
+    wms = {"down": False, "lists": 0, "deletes": [], "delete_fail": False, "already": False, "retrieves": 0, "stale_list": False}
     materials = [
         {"EntityId": 13, "MaterialSku": [{"Sku": "Ammeltz", "UomCode": "EA", "QtyPerUom": 1, "MaterialBarcode": [{"Barcode": "4987072048511"}]}]},
-        {"EntityId": 20, "MaterialSku": [{"Sku": "test", "UomCode": "EA", "QtyPerUom": 1, "MaterialBarcode": [{"Barcode": "000"}]}]},
-        {"EntityId": 2, "MaterialSku": [{"Sku": "Nextar", "UomCode": "EA", "QtyPerUom": 1, "MaterialBarcode": [{"Barcode": "8993175540797"}]}]},
+        {"EntityId": 20, "MaterialDescription": "000", "MaterialSku": [{"Sku": "000", "Description": "000", "UomCode": "EA", "QtyPerUom": 1, "MaterialBarcode": [{"Barcode": "000"}]}]},
+        {"EntityId": 2, "MaterialDescription": "Nextar Brownie", "MaterialSku": [{"Sku": "Nextar", "Description": "Nextar Brownie", "UomCode": "EA", "QtyPerUom": 1, "MaterialBarcode": [{"Barcode": "8993175540797"}]}]},
     ]
 
     class Wms(http.server.BaseHTTPRequestHandler):
@@ -1279,7 +1279,22 @@ def verify_wms_status(client, web) -> None:
                 return self._send(200, {}, cookies=[".AspNetAuth=s; path=/"])
             if self.path == "/Services/Material/MasterRecord/List":
                 wms["lists"] += 1
+                if wms["stale_list"]:
+                    # List child rows lag behind: they still show the old description "000".
+                    stale = json.loads(json.dumps(materials))
+                    for m in stale:
+                        if m["EntityId"] == 20:
+                            m["MaterialDescription"] = "000"
+                            m["MaterialSku"][0]["Description"] = "000"
+                    return self._send(200, {"Entities": stale})
                 return self._send(200, {"Entities": materials})
+            if self.path == "/Services/Material/MasterRecord/Retrieve":
+                wms["retrieves"] += 1
+                entity_id = json.loads(raw or b"{}").get("EntityId")
+                for m in materials:
+                    if m["EntityId"] == entity_id:
+                        return self._send(200, {"Entity": m})
+                return self._send(404, {"Error": {"Code": "NotFound", "Message": "Not found"}})
             return self._send(404, {"Error": {"Code": "NotFound", "Message": "Not found"}})
 
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Wms)
@@ -1386,7 +1401,55 @@ def verify_wms_status(client, web) -> None:
         conn.execute("UPDATE skus SET asm_sku = '130130', asm_description = 'Wrong name' WHERE id = ?", (ids["ws_ammeltz"],))
         conn.commit()
         desc = {r["id"]: r for r in client.get("/api/skus/wms-status").json()["rows"]}[ids["ws_ammeltz"]]
-        check("three-way description mismatch", any(n.startswith("Description differs") for n in desc["notes"]) and "pull" in desc["fixes"], str(desc))
+        conn.execute("UPDATE skus SET asm_description = '' WHERE id = ?", (ids["ws_ammeltz"],))
+        conn.execute("UPDATE skus SET asm_description = 'Nextar_Brownie' WHERE id = ?", (ids["ws_shared_a"],))
+        conn.execute("UPDATE skus SET asm_description = 'sd_card' WHERE id = ?", (ids["ws_shared_b"],))
+        conn.commit()
+        drows = {r["id"]: r for r in client.get("/api/skus/wms-status").json()["rows"]}
+        sa, sb = drows[ids["ws_shared_a"]], drows[ids["ws_shared_b"]]
+        check(
+            "shared-barcode rows each compare their own description",
+            any(n == "Description differs: app description Nextar_Brownie, WMS SKU description Nextar Brownie" for n in sa["notes"])
+            and any(n == "Description differs: app description sd_card, WMS SKU description Nextar Brownie" for n in sb["notes"]),
+            str((sa["notes"], sb["notes"])),
+        )
+        check(
+            "shared-barcode rows note the other row",
+            "Shares barcode with ws_shared_b" in sa["notes"] and "Shares barcode with ws_shared_a" in sb["notes"],
+            str((sa["notes"], sb["notes"])),
+        )
+        conn.execute("UPDATE skus SET asm_description = '' WHERE id IN (?, ?)", (ids["ws_shared_a"], ids["ws_shared_b"]))
+        conn.commit()
+
+        # Rename in the WMS ("000" -> "test"). List child rows are stale; Retrieve has the new description.
+        test_id = client.post("/api/skus", json={"sku": "ws_test", "name": "test", "barcode": "000", "uom": "EA", "asm_description": "test"}).json()["id"]
+        for m in materials:
+            if m["EntityId"] == 20:
+                m["MaterialDescription"] = "test"
+                m["MaterialSku"][0]["Description"] = "test"
+        wms["stale_list"] = True
+        client.get("/api/skus/wms-status")  # cached read is fine; Refresh must re-read
+        refreshed = client.get("/api/skus/wms-status?refresh=true").json()
+        trow = {r["id"]: r for r in refreshed["rows"]}[test_id]
+        check(
+            "rename in the WMS is seen after Refresh (Retrieve preferred over stale List)",
+            not any(n.startswith("Description differs") for n in trow["notes"]) and wms["retrieves"] > 0 and bool(refreshed.get("checked_at")),
+            str((trow, wms["retrieves"], refreshed.get("checked_at"))),
+        )
+        wms["stale_list"] = False
+        pull = client.get("/api/skus/wms-match").json()
+        prow = next((r for r in pull["matched"] if r["id"] == ids["ws_shared_b"]), {})
+        check(
+            "pull from WMS previews the live WMS description",
+            pull.get("live_wms") is True and prow.get("proposed", {}).get("asm_description") == "Nextar Brownie" and prow.get("description_field") == "WMS SKU description",
+            str(prow),
+        )
+        client.post("/api/skus/wms-match/apply")
+        stored = conn.execute("SELECT asm_description FROM skus WHERE id = ?", (ids["ws_shared_b"],)).fetchone()[0]
+        stored_test = conn.execute("SELECT asm_description FROM skus WHERE id = ?", (test_id,)).fetchone()[0]
+        check("pull from WMS applies the live WMS description", stored == "Nextar Brownie" and stored_test == "test", f"{stored!r} {stored_test!r}")
+        conn.execute("UPDATE skus SET asm_description = '' WHERE id = ?", (ids["ws_shared_b"],))
+        conn.commit()
         conn.execute("UPDATE skus SET asm_description = '' WHERE id = ?", (ids["ws_ammeltz"],))
         conn.commit()
 
