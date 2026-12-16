@@ -624,6 +624,7 @@ def verify_web() -> None:
 
         verify_wms(client, web, waves)
         verify_sync_now(client, web, waves)
+        verify_wms_status(client, web)
 
 
 def verify_wms(client, web, waves) -> None:
@@ -1231,6 +1232,104 @@ def verify_sync_now(client, web, waves) -> None:
         web.wms_sync.ACK_TIMEOUT = old_timeout
         wms_server.shutdown()
         mqtt_server.shutdown()
+
+
+def verify_wms_status(client, web) -> None:
+    """SKU database WMS column: live check against a fake WMS that runs only inside this test."""
+    import http.server
+
+    wms = {"down": False, "lists": 0}
+    materials = [
+        {"EntityId": 13, "MaterialSku": [{"Sku": "Ammeltz", "UomCode": "EA", "QtyPerUom": 1, "MaterialBarcode": [{"Barcode": "4987072048511"}]}]},
+        {"EntityId": 20, "MaterialSku": [{"Sku": "test", "UomCode": "EA", "QtyPerUom": 1, "MaterialBarcode": [{"Barcode": "000"}]}]},
+        {"EntityId": 2, "MaterialSku": [{"Sku": "Nextar", "UomCode": "EA", "QtyPerUom": 1, "MaterialBarcode": [{"Barcode": "8993175540797"}]}]},
+    ]
+
+    class Wms(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *_a) -> None:
+            return None
+
+        def _send(self, status, body, cookies=()):
+            raw = json.dumps(body).encode() if not isinstance(body, bytes) else body
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json" if not isinstance(body, bytes) else "text/html")
+            self.send_header("Content-Length", str(len(raw)))
+            for c in cookies:
+                self.send_header("Set-Cookie", c)
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self):
+            self._send(200, b"<html></html>", cookies=["CSRF-TOKEN=tok; path=/"])
+
+        def do_POST(self):
+            n = int(self.headers.get("Content-Length") or 0)
+            self.rfile.read(n)
+            if wms["down"]:
+                return self._send(500, {"Error": {"Code": "Server", "Message": "WMS is down"}})
+            if self.path == "/Account/Login":
+                return self._send(200, {}, cookies=[".AspNetAuth=s; path=/"])
+            if self.path == "/Services/Material/MasterRecord/List":
+                wms["lists"] += 1
+                return self._send(200, {"Entities": materials})
+            return self._send(404, {"Error": {"Code": "NotFound", "Message": "Not found"}})
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Wms)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    conn = web.db.get_conn()
+    try:
+        client.put("/api/settings", json={"wms_base_url": f"http://127.0.0.1:{server.server_address[1]}", "wms_username": "admin", "wms_password": "pw"})
+        ids = {}
+        for sku, barcode in (("ws_ammeltz", "4987072048511"), ("ws_missing", "9559999999991"), ("ws_nobarcode", ""), ("ws_shared_a", "8993175540797"), ("ws_shared_b", "8993175540797")):
+            ids[sku] = client.post("/api/skus", json={"sku": sku, "name": sku, "barcode": barcode or "tmp", "uom": "EA"}).json()["id"]
+        conn.execute("UPDATE skus SET barcode = '' WHERE id = ?", (ids["ws_nobarcode"],))
+        conn.execute("DELETE FROM mqtt_log WHERE topic = 'WMS/asm/master/barcode'")
+        conn.execute(
+            "INSERT INTO mqtt_log (received_at, topic, qos, retain, payload_size, payload_text, payload_base64, truncated) VALUES (?, 'WMS/asm/master/barcode', 0, 0, 10, ?, 0, 0)",
+            (web.iso_now(), json.dumps({"id": 5, "syncType": "full", "barcodes": [{"sku": "130130", "uom": "EA", "barcode": "4987072048511", "qtyPerUom": 1}]})),
+        )
+        conn.commit()
+        web._wms_status_cache.update({"at": 0.0, "key": None, "result": None})
+
+        status = client.get("/api/skus/wms-status?refresh=true").json()
+        rows = {r["id"]: r for r in status["rows"]}
+        found = rows[ids["ws_ammeltz"]]
+        check(
+            "wms status finds an item not created by the app",
+            status["checked"] is True and found["state"] == "in_wms" and found["wms_entity_id"] == 13 and found["in_asm_list"] is True and found["asm_code"] == "130130",
+            str(found),
+        )
+        check("wms status marks a missing item", rows[ids["ws_missing"]]["state"] == "missing" and rows[ids["ws_missing"]]["in_wms"] is False)
+        check("wms status no barcode", rows[ids["ws_nobarcode"]]["state"] == "no_barcode")
+        check(
+            "wms status shared barcode shows the same item",
+            rows[ids["ws_shared_a"]]["wms_entity_id"] == 2 and rows[ids["ws_shared_b"]]["wms_entity_id"] == 2,
+        )
+        stored = conn.execute("SELECT wms_entity_id FROM skus WHERE id = ?", (ids["ws_ammeltz"],)).fetchone()[0]
+        check("wms status stores the found entity id", stored == 13, str(stored))
+        lists = wms["lists"]
+        client.get("/api/skus/wms-status")
+        check("wms status is cached", wms["lists"] == lists, f"{lists} -> {wms['lists']}")
+        client.get("/api/skus/wms-status?refresh=true")
+        check("wms status refresh reads again", wms["lists"] == lists + 1)
+
+        # WMS unreachable or failing: fall back to stored ids, unknown items are not checked.
+        wms["down"] = True
+        down = client.get("/api/skus/wms-status?refresh=true").json()
+        drows = {r["id"]: r for r in down["rows"]}
+        check(
+            "wms status failure falls back",
+            down["checked"] is False and down["reason"] and "down" in down["reason"]
+            and drows[ids["ws_ammeltz"]]["state"] == "in_wms" and drows[ids["ws_ammeltz"]]["wms_entity_id"] == 13
+            and drows[ids["ws_missing"]]["state"] == "not_checked",
+            str(down),
+        )
+        client.put("/api/settings", json={"clear_wms_password": True})
+        web.wms_client._cached = None
+        unset = client.get("/api/skus/wms-status?refresh=true").json()
+        check("wms status login not set", unset["checked"] is False and "not set" in (unset["reason"] or ""), str(unset))
+    finally:
+        server.shutdown()
 
 
 def verify_pi() -> None:

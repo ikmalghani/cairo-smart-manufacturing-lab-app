@@ -1234,6 +1234,82 @@ def list_skus(q: str | None = None) -> dict:
     return {"skus": rows, "master_logged": master_logged}
 
 
+_wms_status_lock = threading.Lock()
+_wms_status_cache: dict = {"at": 0.0, "key": None, "result": None}
+WMS_STATUS_TTL = 60.0
+
+
+def _asm_codes() -> tuple[dict, bool]:
+    try:
+        _source, entries = wms_match.latest_master()
+        return {entry["barcode"]: entry["asm_sku"] for entry in entries}, True
+    except wms_match.NoMasterList:
+        return {}, False
+
+
+@app.get("/api/skus/wms-status")
+def sku_wms_status(refresh: bool = False) -> dict:
+    """Whether each product exists in the WMS, matched by barcode against the live WMS item list. Reads only."""
+    settings = db.get_settings()
+    key = (settings.get("wms_base_url"), settings.get("wms_username"), settings.get("wms_password"))
+    now = time.monotonic()
+    with _wms_status_lock:
+        cached = _wms_status_cache
+        if not refresh and cached["result"] is not None and cached["key"] == key and now - cached["at"] < WMS_STATUS_TTL:
+            fetched = cached["result"]
+        else:
+            fetched = None
+    if fetched is None:
+        try:
+            data = wms_sync.fetch_barcodes(settings)
+            by_barcode = {}
+            for entry in data["entries"]:
+                by_barcode.setdefault(entry["barcode"], entry.get("material_id"))
+            fetched = {"checked": True, "reason": None, "by_barcode": by_barcode, "source": data["source"]}
+        except wms_sync.SyncError as exc:
+            fetched = {"checked": False, "reason": exc.message, "by_barcode": {}, "source": None}
+        except Exception as exc:  # noqa: BLE001
+            fetched = {"checked": False, "reason": f"The WMS could not be read ({type(exc).__name__})", "by_barcode": {}, "source": None}
+        if fetched["checked"]:
+            with _wms_status_lock:
+                _wms_status_cache.update({"at": time.monotonic(), "key": key, "result": fetched})
+    codes, master_logged = _asm_codes()
+    rows = []
+    conn = db.get_conn()
+    for row in _sku_rows(None):
+        barcode = (row["barcode"] or "").strip()
+        item = {
+            "id": row["id"],
+            "barcode": barcode,
+            "in_asm_list": bool(barcode) and barcode in codes,
+            "asm_code": codes.get(barcode) or row["asm_sku"] or "",
+            "wms_entity_id": row["wms_entity_id"],
+        }
+        if not barcode:
+            item.update({"state": "no_barcode", "in_wms": False})
+        elif fetched["checked"]:
+            if barcode in fetched["by_barcode"]:
+                entity = fetched["by_barcode"][barcode]
+                item.update({"state": "in_wms", "in_wms": True, "wms_entity_id": entity if entity is not None else row["wms_entity_id"]})
+                if entity is not None and row["wms_entity_id"] != entity:
+                    conn.execute("UPDATE skus SET wms_entity_id = ? WHERE id = ?", (entity, row["id"]))
+            else:
+                item.update({"state": "missing", "in_wms": False})
+        elif row["wms_entity_id"]:
+            item.update({"state": "in_wms", "in_wms": True})
+        else:
+            item.update({"state": "not_checked", "in_wms": False})
+        rows.append(item)
+    conn.commit()
+    return {
+        "checked": fetched["checked"],
+        "reason": fetched["reason"],
+        "source": fetched["source"],
+        "master_logged": master_logged,
+        "rows": rows,
+    }
+
+
 def _wms_fail(exc: wms_client.WmsError) -> HTTPException:
     return HTTPException(exc.status if exc.status in (400, 401, 503) else 502, exc.message)
 

@@ -171,3 +171,15 @@ export const sendSyncNow = (confirmRemovals: boolean, confirmCodeChanges = false
     method: "POST",
     body: JSON.stringify({ confirm_removals: confirmRemovals, confirm_code_changes: confirmCodeChanges }),
   });
+
+export type WmsStatusRow = {
+  id: number;
+  barcode: string;
+  state: "in_wms" | "missing" | "no_barcode" | "not_checked";
+  in_wms: boolean;
+  wms_entity_id: number | null;
+  in_asm_list: boolean;
+  asm_code: string;
+};
+export type WmsStatus = { checked: boolean; reason: string | null; master_logged: boolean; rows: WmsStatusRow[] };
+export const getWmsStatus = (refresh = false) => request<WmsStatus>("/api/skus/wms-status" + (refresh ? "?refresh=true" : ""));

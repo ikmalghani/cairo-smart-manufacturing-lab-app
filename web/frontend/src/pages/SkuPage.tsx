@@ -8,6 +8,7 @@ import {
   deleteSku,
   exportSkus,
   importSkus,
+  getWmsStatus,
   listSkus,
   previewWmsMatch,
   syncSkus,
@@ -16,8 +17,9 @@ import {
 import { CreateInWmsDialog, WmsBadges } from "../components/CreateInWmsDialog";
 import { SyncNowDialog } from "../components/SyncNowDialog";
 import type { OutletContext } from "../components/Shell";
-import { Button, Field, ModelStatus, Notice, SelectInput, TextInput } from "../components/ui";
+import { Button, Field, Notice, SelectInput, TextInput } from "../components/ui";
 import type { Sku, WmsMatchPreview } from "../types";
+import type { WmsStatus, WmsStatusRow } from "../api";
 
 function klStamp(iso: string) {
   const date = new Date(iso);
@@ -46,6 +48,39 @@ function FromTo({ from, to, changed, mono = false }: { from: string; to: string;
   );
 }
 
+function WmsCell({
+  row,
+  status,
+  loaded,
+  onCreate,
+}: {
+  row: Sku;
+  status: WmsStatusRow | undefined;
+  loaded: boolean;
+  onCreate: () => void;
+}) {
+  const quiet = "text-[13px] text-muted";
+  if (!row.barcode) return <span className={quiet}>No barcode</span>;
+  if (!loaded) return <span className={quiet}>Checking WMS</span>;
+  if (status?.state === "in_wms") {
+    return (
+      <span className="inline-flex flex-wrap items-center gap-2 text-[13px]">
+        <span className="text-ink">{status.wms_entity_id ? "In WMS (#" + status.wms_entity_id + ")" : "In WMS"}</span>
+        {status.in_asm_list ? <span className="text-secondary">In ASM list</span> : null}
+      </span>
+    );
+  }
+  if (status?.state === "missing") {
+    return (
+      <button type="button" className="press text-[13px] text-secondary hover:text-ink" onClick={onCreate}>
+        Create in WMS
+      </button>
+    );
+  }
+  if (row.wms_entity_id) return <WmsBadges sku={row} />;
+  return <span className={quiet}>Not checked</span>;
+}
+
 const EMPTY = { sku: "", name: "", barcode: "", uom: "EA", asm_sku: "", asm_description: "" };
 
 export function SkuPage() {
@@ -60,6 +95,23 @@ export function SkuPage() {
   const [error, setError] = useState<string | null>(null);
   const [wmsFor, setWmsFor] = useState<Sku | null>(null);
   const [syncNowOpen, setSyncNowOpen] = useState(false);
+  const [wmsStatus, setWmsStatus] = useState<WmsStatus | null>(null);
+  const [wmsStatusError, setWmsStatusError] = useState(false);
+
+  const loadWmsStatus = (refresh = false) => {
+    getWmsStatus(refresh)
+      .then((data) => {
+        setWmsStatus(data);
+        setWmsStatusError(false);
+      })
+      .catch(() => setWmsStatusError(true));
+  };
+
+  useEffect(() => {
+    loadWmsStatus();
+    // status loads on its own so the table shows straight away
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
   const [matchOpen, setMatchOpen] = useState(false);
   const [match, setMatch] = useState<WmsMatchPreview | null>(null);
   const [matchBusy, setMatchBusy] = useState(false);
@@ -368,11 +420,26 @@ export function SkuPage() {
           ) : null}
         </section>
       ) : null}
+      {wmsStatus && !wmsStatus.checked ? (
+        <p className="text-[13px] text-secondary">
+          {"WMS not checked: " + (wmsStatus.reason || "the WMS could not be read")}{" "}
+          <button type="button" className="press underline hover:text-ink" onClick={() => loadWmsStatus(true)}>
+            Check again
+          </button>
+        </p>
+      ) : wmsStatusError ? (
+        <p className="text-[13px] text-secondary">
+          WMS not checked: the console did not answer.{" "}
+          <button type="button" className="press underline hover:text-ink" onClick={() => loadWmsStatus(true)}>
+            Check again
+          </button>
+        </p>
+      ) : null}
       <div className="panel min-h-0 flex-1 overflow-auto">
         <table className="w-full border-collapse text-left">
           <thead className="sticky top-0 bg-card text-secondary">
             <tr className="border-b border-[rgba(237,237,237,0.08)]">
-              {["SKU", "Product name", "Barcode", "ASM SKU", "UOM", "Samples", "Model status", "WMS", ""].map((heading) => (
+              {["SKU", "Product name", "Barcode", "ASM SKU", "UOM", "WMS", ""].map((heading) => (
                 <th key={heading || "actions"} className="px-4 py-3 font-medium">
                   {heading}
                 </th>
@@ -382,7 +449,7 @@ export function SkuPage() {
           <tbody>
             {rows.length === 0 ? (
               <tr>
-                <td colSpan={9} className="px-4 py-8 text-secondary">
+                <td colSpan={7} className="px-4 py-8 text-secondary">
                   {query ? "No products match this search" : "No products yet"}
                 </td>
               </tr>
@@ -394,18 +461,8 @@ export function SkuPage() {
                 <td className="num px-4 py-3">{row.barcode}</td>
                 <td className="num px-4 py-3">{row.asm_sku}</td>
                 <td className="num px-4 py-3">{row.uom}</td>
-                <td className="num px-4 py-3">{row.samples}</td>
                 <td className="px-4 py-3">
-                  <ModelStatus status={row.model_status} />
-                </td>
-                <td className="px-4 py-3">
-                  {row.wms_entity_id ? (
-                    <WmsBadges sku={row} />
-                  ) : (
-                    <button type="button" className="press text-[13px] text-secondary hover:text-ink" onClick={() => setWmsFor(row)}>
-                      Create in WMS
-                    </button>
-                  )}
+                  <WmsCell row={row} status={wmsStatus?.rows.find((item) => item.id === row.id)} loaded={wmsStatus !== null || wmsStatusError} onCreate={() => setWmsFor(row)} />
                 </td>
                 <td className="px-4 py-3 text-right">
                   <button type="button" className="press text-secondary hover:text-ink" onClick={() => openEdit(row)}>
@@ -424,6 +481,7 @@ export function SkuPage() {
           onClose={() => setWmsFor(null)}
           onCreated={(saved, entityId) => {
             setWmsFor(null);
+            loadWmsStatus(true);
             reload().catch(() => undefined);
             setNotice(saved.sku + " is in the WMS (#" + entityId + "). The ASM receives it at the next WMS sync, about every 30 minutes.");
           }}
