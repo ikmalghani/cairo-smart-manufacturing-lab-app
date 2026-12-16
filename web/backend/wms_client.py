@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 import threading
+from urllib.parse import urlsplit
 
 log = logging.getLogger("uvicorn.error")
 
@@ -18,6 +19,46 @@ LOGIN_PATH = "/Account/Login"
 UOM_IDS = {"EA": 1}
 AUTH_COOKIE_PART = "AspNetAuth"
 CSRF_COOKIE = "CSRF-TOKEN"
+REFRESH_PATHS = ("/", "/Material/MasterRecord")
+ANTIFORGERY_PART = "Antiforgery"
+TOKEN_REJECTED = "The WMS rejected the security token (empty 400) even after refreshing it"
+
+
+class CookieJar:
+    """Keeps every cookie the WMS sets and sends them all back on every request to the WMS.
+
+    httpx's own jar follows browser rules: it does not send a cookie marked Secure over plain http, and it only sends a
+    cookie to paths under the cookie's path. The WMS is plain http, so those rules could silently drop the antiforgery
+    cookie. This jar ignores the Secure flag and the path. It is only used for the one WMS host.
+    """
+
+    def __init__(self) -> None:
+        self.values: dict[str, str] = {}
+
+    def clear(self) -> None:
+        self.values.clear()
+
+    def absorb(self, response: httpx.Response) -> None:
+        for reply in [*response.history, response]:
+            for raw in reply.headers.get_list("set-cookie"):
+                first = raw.split(";", 1)[0]
+                if "=" not in first:
+                    continue
+                name, value = first.split("=", 1)
+                name = name.strip()
+                attrs = raw.lower()
+                if not name:
+                    continue
+                if "max-age=0" in attrs.replace(" ", "") or "expires=thu, 01 jan 1970" in attrs:
+                    self.values.pop(name, None)
+                    continue
+                self.values[name] = value.strip()
+
+    def header(self) -> str:
+        return "; ".join(f"{name}={value}" for name, value in self.values.items())
+
+    def names(self) -> list[str]:
+        return sorted(self.values)
 
 
 class WmsError(Exception):
@@ -114,30 +155,83 @@ class WmsSession:
         self._lock = threading.RLock()
         self._client = httpx.Client(base_url=self.base_url, timeout=timeout, follow_redirects=False)
         self._signed_in = False
+        self._jar = CookieJar()
+
+    def _absorb(self, response: httpx.Response) -> None:
+        self._jar.absorb(response)
+        # The client keeps its own jar as well; it is emptied so it never adds cookies of its own.
+        self._client.cookies.clear()
+
+    def _origin(self) -> str:
+        parts = urlsplit(self.base_url)
+        return f"{parts.scheme}://{parts.netloc}" if parts.scheme and parts.netloc else self.base_url
 
     def close(self) -> None:
         self._client.close()
 
     def _csrf(self) -> str:
-        value = ""
-        for cookie in self._client.cookies.jar:
-            if cookie.name == CSRF_COOKIE and cookie.value:
-                value = cookie.value
-        return value
+        return self._jar.values.get(CSRF_COOKIE, "")
 
-    def _headers(self) -> dict[str, str]:
-        return {
-            "Accept": "application/json",
-            "Content-Type": "application/json",
+    def _headers(self, accept: str = "application/json") -> dict[str, str]:
+        origin = self._origin()
+        headers = {
+            "Accept": accept,
             "X-CSRF-TOKEN": self._csrf(),
             "X-Requested-With": "XMLHttpRequest",
+            "Origin": origin,
+            "Referer": origin + "/",
         }
+        if accept == "application/json":
+            headers["Content-Type"] = "application/json"
+        if self._jar.values:
+            headers["Cookie"] = self._jar.header()
+        return headers
 
     def _has_session(self) -> bool:
-        return any(AUTH_COOKIE_PART in cookie.name and cookie.value for cookie in self._client.cookies.jar)
+        return any(AUTH_COOKIE_PART in name and value for name, value in self._jar.values.items())
 
-    def _where(self) -> str:
-        return self.base_url or "the WMS"
+    def _log_cookies(self, step: str) -> None:
+        names = self._jar.names()
+        antiforgery = any(ANTIFORGERY_PART in name for name in names)
+        log.warning(
+            "WMS %s: cookies held: %s; CSRF-TOKEN %s; antiforgery cookie %s",
+            step,
+            ", ".join(names) or "none",
+            "present" if self._csrf() else "missing",
+            "present" if antiforgery else "missing",
+        )
+
+    def _get(self, path: str, follow: bool = False) -> httpx.Response:
+        response = self._client.get(path, headers=self._headers("text/html"), follow_redirects=follow)
+        self._absorb(response)
+        return response
+
+    def _refresh_token(self) -> None:
+        """GET a signed-in page so the WMS issues a CSRF-TOKEN for the signed-in user."""
+        before = self._csrf()
+        for path in REFRESH_PATHS:
+            response = self._get(path)
+            hops = 0
+            while 300 <= response.status_code < 400 and hops < 3:
+                location = response.headers.get("location") or ""
+                target = urlsplit(location)
+                if LOGIN_PATH.lower() in location.lower() or (target.netloc and target.netloc != urlsplit(self.base_url).netloc):
+                    break
+                response = self._get(location)
+                hops += 1
+            location = response.headers.get("location") or ""
+            turned_away = 300 <= response.status_code < 400
+            log.warning(
+                "WMS token refresh GET %s answered HTTP %s%s",
+                path,
+                response.status_code,
+                f" (redirect to {location})" if turned_away else "",
+            )
+            if response.status_code < 300 and self._csrf():
+                break
+        after = self._csrf()
+        log.warning("WMS token refresh: CSRF-TOKEN %s", "changed" if after != before else "unchanged")
+        self._log_cookies("after token refresh")
 
     def login(self) -> None:
         if not self.base_url:
@@ -146,15 +240,21 @@ class WmsSession:
             raise WmsError(400, "The WMS user name and password are not set. Add them on Connect.")
         with self._lock:
             self._client.cookies.clear()
+            self._jar.clear()
             self._signed_in = False
             try:
-                # The first GET hands out the CSRF cookie that the sign-in and every later call send back.
-                self._client.get(LOGIN_PATH, headers={"Accept": "text/html"}, follow_redirects=True)
+                # The first GET hands out the CSRF cookie that the sign-in sends back.
+                page = self._get(LOGIN_PATH, follow=True)
+                log.warning("WMS GET %s answered HTTP %s", LOGIN_PATH, page.status_code)
+                self._log_cookies("before sign-in")
+                anonymous_token = self._csrf()
                 response = self._client.post(
                     LOGIN_PATH,
                     json={"Username": self.username, "Password": self._password},
                     headers=self._headers(),
                 )
+                self._absorb(response)
+                log.warning("WMS POST %s answered HTTP %s", LOGIN_PATH, response.status_code)
             except httpx.HTTPError as exc:
                 log.warning("WMS sign-in could not connect to %s: %s", self._where(), type(exc).__name__)
                 raise WmsError(503, f"Could not connect to the WMS at {self._where()} to sign in ({type(exc).__name__})") from exc
@@ -175,6 +275,13 @@ class WmsSession:
                 _log_answer("sign-in", response, self._password)
                 raise WmsError(502, f"The WMS answered the sign-in (HTTP {response.status_code}) but did not start a session (no .AspNetAuth cookie)")
             self._signed_in = True
+            self._log_cookies("after sign-in")
+            # A token issued before sign-in is tied to the anonymous user, so get one for the signed-in user.
+            self._refresh_token()
+            log.warning(
+                "WMS CSRF-TOKEN after sign-in and refresh is %s the token from before sign-in",
+                "different from" if self._csrf() != anonymous_token else "the same as",
+            )
 
     def call(self, path: str, body: dict) -> dict:
         """POST a service call. Signs in first if needed, and once more if the WMS says the session has ended."""
@@ -192,6 +299,15 @@ class WmsSession:
                         f"The WMS refused the create even after signing in again (HTTP {response.status_code}). "
                         "The session or the CSRF token was not accepted. Check the WMS user on Connect.",
                     )
+        if _empty_400(response):
+            # Probably the antiforgery token was refused. Get a fresh token and try the create once more.
+            log.warning("WMS create answered HTTP 400 with an empty body; refreshing the token and retrying once")
+            with self._lock:
+                self._refresh_token()
+                response = self._post(path, body)
+            if _empty_400(response):
+                _log_answer("create after token refresh", response, self._password)
+                raise WmsError(502, TOKEN_REJECTED)
         message = _error_message(response)
         if response.status_code >= 400 or message or 300 <= response.status_code < 400:
             _log_answer("create", response, self._password)
@@ -213,10 +329,17 @@ class WmsSession:
 
     def _post(self, path: str, body: dict) -> httpx.Response:
         try:
-            return self._client.post(path, json=body, headers=self._headers())
+            response = self._client.post(path, json=body, headers=self._headers())
         except httpx.HTTPError as exc:
             log.warning("WMS create could not connect to %s: %s", self._where(), type(exc).__name__)
             raise WmsError(503, f"Could not connect to the WMS at {self._where()} to create the product ({type(exc).__name__})") from exc
+        self._absorb(response)
+        log.warning("WMS POST %s answered HTTP %s", path, response.status_code)
+        return response
+
+
+def _empty_400(response: httpx.Response) -> bool:
+    return response.status_code == 400 and not response.content.strip()
 
 
 _cache_lock = threading.Lock()

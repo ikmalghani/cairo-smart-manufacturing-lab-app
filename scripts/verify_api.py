@@ -630,7 +630,8 @@ def verify_wms(client, web, waves) -> None:
     import http.server
     import secrets
 
-    state = {"sessions": set(), "created": [], "logins": 0, "creates": 0, "unauth": "401", "mqtt_before": len(waves.sender.published)}
+    state = {"sessions": set(), "created": [], "logins": 0, "creates": 0, "unauth": "401", "mqtt_before": len(waves.sender.published),
+             "tokens": {}, "anon": set(), "origin_ok": True, "antiforgery_ok": True, "stale_once": False, "always_empty": False, "refreshes": 0}
     good = {"user": "admin", "password": "s3cret-pw"}
 
     class Handler(http.server.BaseHTTPRequestHandler):
@@ -658,8 +659,29 @@ def verify_wms(client, web, waves) -> None:
             self.wfile.write(raw)
 
         def do_GET(self) -> None:
+            jar = self._cookies()
             if self.path.startswith("/Account/Login"):
-                self._send(200, b"<html>login</html>", cookies=[f"CSRF-TOKEN={secrets.token_hex(8)}; path=/; samesite=lax"])
+                token = "anon-" + secrets.token_hex(8)
+                state["anon"].add(token)
+                self._send(200, b"<html>login</html>", cookies=[f"CSRF-TOKEN={token}; path=/; samesite=lax"])
+            elif self.path == "/":
+                # Like a signed-out browser, the root sends a visitor without a session to the login page.
+                if jar.get(".AspNetAuth") not in state["sessions"]:
+                    return self._send(302, b"", headers=[("Location", "/Account/Login?ReturnUrl=%2F")])
+                self._send(302, b"", headers=[("Location", "/Material/MasterRecord")])
+            elif self.path.startswith("/Material/MasterRecord"):
+                sid = jar.get(".AspNetAuth")
+                if sid not in state["sessions"]:
+                    return self._send(302, b"", headers=[("Location", "/Account/Login?ReturnUrl=%2F")])
+                # The signed-in page issues a request token bound to this user, plus the antiforgery cookie.
+                # The antiforgery cookie is marked Secure and scoped to /Material, which a browser-style jar would not send to /Services over http.
+                state["refreshes"] += 1
+                token = "user-" + secrets.token_hex(8)
+                state["tokens"][sid] = token
+                self._send(200, b"<html>materials</html>", cookies=[
+                    f"CSRF-TOKEN={token}; path=/; samesite=lax",
+                    ".AspNetCore.Antiforgery.Test=anti; path=/Material; secure; httponly",
+                ])
             else:
                 self._send(404, {"Error": {"Code": "NotFound", "Message": "Not found"}})
 
@@ -683,8 +705,19 @@ def verify_wms(client, web, waves) -> None:
                     if state["unauth"] == "redirect":
                         return self._send(302, b"", headers=[("Location", "/Account/Login?ReturnUrl=%2F")])
                     return self._send(401, {"Error": {"Code": "NotLoggedIn", "Message": "Not signed in"}})
-                if not csrf_ok or self.headers.get("Accept") != "application/json":
-                    return self._send(400, {"Error": {"Code": "AntiForgery", "Message": "Invalid CSRF token"}})
+                sid = jar.get(".AspNetAuth")
+                if self.headers.get("Origin") != base or not (self.headers.get("Referer") or "").startswith(base):
+                    state["origin_ok"] = False
+                if jar.get(".AspNetCore.Antiforgery.Test") != "anti":
+                    state["antiforgery_ok"] = False
+                # Antiforgery failure: 400 with an empty body. A token issued before sign-in is rejected.
+                if not csrf_ok or self.headers.get("Accept") != "application/json" or state["tokens"].get(sid) != jar.get("CSRF-TOKEN") \
+                        or jar.get(".AspNetCore.Antiforgery.Test") != "anti" or state["always_empty"]:
+                    return self._send(400, b"")
+                if state["stale_once"]:
+                    state["stale_once"] = False
+                    state["tokens"][sid] = "user-rotated"
+                    return self._send(400, b"")
                 entity = body["Entity"]
                 if entity["MaterialNumber"] == "DUPLICATE":
                     return self._send(400, {"Error": {"Code": "ValidationError", "Message": "Material number already exists"}})
@@ -770,7 +803,7 @@ def verify_wms(client, web, waves) -> None:
         problem = client.post(f"/api/skus/{plain_id}/create-in-wms", json={"wms_sku": "PROBLEM400"})
         check("problem details surfaced", "Entity.MaterialNumber: The field is not valid." in problem.json()["detail"], problem.text)
         empty = client.post(f"/api/skus/{plain_id}/create-in-wms", json={"wms_sku": "EMPTY400"})
-        check("empty 400 body says so", "empty answer" in empty.json()["detail"], empty.text)
+        check("empty 400 retried once then named as the security token", "security token (empty 400)" in empty.json()["detail"], empty.text)
         dup_hint = client.post(f"/api/skus/{plain_id}/create-in-wms", json={"wms_sku": "DUPLICATE"})
         check("duplicate hint", "Delete the old item in the WMS" in dup_hint.json()["detail"], dup_hint.text)
         check("failed create stores nothing", client.get("/api/skus").json()["skus"][0].get("wms_entity_id") is None or all(r.get("wms_entity_id") is None for r in client.get("/api/skus").json()["skus"] if r["id"] == sku_id))
@@ -779,6 +812,11 @@ def verify_wms(client, web, waves) -> None:
         check("created in wms", created.status_code == 200 and created.json()["entity_id"] == 18 and created.json()["sku"]["wms_entity_id"] == 18, created.text)
         sent = state["created"][0]["Entity"]
         check("created body reached the wms", sent["MaterialNumber"] == "140999" and sent["MaterialSku"][0]["MaterialBarcode"][0]["Barcode"] == "9558888888888")
+        check("create used the token issued after sign-in", state["refreshes"] >= 1 and state["origin_ok"] and state["antiforgery_ok"])
+        state["stale_once"] = True
+        stale_id = client.post("/api/skus", json={"sku": "UTM-WMS-S", "name": "Stale", "barcode": "9551000990088"}).json()["id"]
+        stale = client.post(f"/api/skus/{stale_id}/create-in-wms", json={"wms_sku": "140994"})
+        check("empty 400 retried after a token refresh", stale.status_code == 200 and stale.json()["entity_id"] > 0, stale.text)
         conn.execute("DELETE FROM mqtt_log WHERE topic = 'WMS/asm/master/barcode'")
         conn.commit()
         row = next(r for r in client.get("/api/skus").json()["skus"] if r["id"] == sku_id)
