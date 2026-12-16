@@ -1329,13 +1329,24 @@ def create_in_wms(sku_id: int, body: WmsCreateIn | None = None) -> dict:
     if not isinstance(entity, int) or isinstance(entity, bool):
         raise HTTPException(502, "The WMS did not return an EntityId, so the product may not have been created")
     fields = plan["fields"]
+    # The entered WMS SKU code becomes the WMS Sku, which is a name. The ASM code is the numeric code the WMS master
+    # assigns, so asm_sku is only set here when the latest master already lists this barcode. Otherwise it is left as it
+    # is, and Match from WMS fills it from the master once the barcode appears there.
+    master_code = None
+    try:
+        _source, master_entries = wms_match.latest_master()
+        master_code = next((e["asm_sku"] for e in master_entries if e["barcode"] == fields["barcode"] and e["asm_sku"]), None)
+    except wms_match.NoMasterList:
+        master_code = None
     conn = db.get_conn()
+    if master_code:
+        conn.execute("UPDATE skus SET asm_sku = ? WHERE id = ?", (master_code, sku_id))
     conn.execute(
         """
-        UPDATE skus SET asm_sku = ?, uom = ?, asm_description = ?, wms_entity_id = ?, wms_created_at = ?, updated_at = ?
+        UPDATE skus SET uom = ?, asm_description = ?, wms_entity_id = ?, wms_created_at = ?, updated_at = ?
         WHERE id = ?
         """,
-        (fields["wms_sku"], fields["uom"], fields["description"], entity, iso_now(), iso_now(), sku_id),
+        (fields["uom"], fields["description"], entity, iso_now(), iso_now(), sku_id),
     )
     conn.commit()
     row = conn.execute(
@@ -1346,6 +1357,7 @@ def create_in_wms(sku_id: int, body: WmsCreateIn | None = None) -> dict:
 
 class SyncNowIn(BaseModel):
     confirm_removals: bool = False
+    confirm_code_changes: bool = False
 
 
 @app.post("/api/wms/sync-now/preview")
@@ -1361,7 +1373,7 @@ def preview_sync_now() -> dict:
 def sync_now(body: SyncNowIn | None = None) -> dict:
     """Publish one full master sync on WMS/asm/master/barcode. Only called after the user confirms the Sync now dialog."""
     try:
-        return wms_sync.send(bool(body and body.confirm_removals))
+        return wms_sync.send(bool(body and body.confirm_removals), bool(body and body.confirm_code_changes))
     except wms_sync.SyncError as exc:
         raise HTTPException(exc.status, exc.message) from exc
 

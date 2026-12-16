@@ -135,7 +135,7 @@ export const previewCreateInWms = (id: number, body: WmsCreateInput) =>
 export const createInWms = (id: number, body: WmsCreateInput) =>
   request<WmsCreated>("/api/skus/" + id + "/create-in-wms", { method: "POST", body: JSON.stringify(body) });
 
-export type SyncEntry = { sku: string; uom: string; barcode: string; qtyPerUom: number };
+export type SyncEntry = { sku: string; uom: string; barcode: string; qtyPerUom: number; name?: string; code_source?: string; code_note?: string };
 export type SyncRecord = {
   id: number;
   sent_at: string;
@@ -156,12 +156,18 @@ export type SyncPlan = {
   added: SyncEntry[];
   removed: SyncEntry[];
   changed: { barcode: string; before: SyncEntry; after: SyncEntry }[];
+  code_changes: { barcode: string; before: SyncEntry; after: SyncEntry }[];
+  code_rule: { rule: string | null; text: string; known: number };
   needs_removal_confirm: boolean;
+  needs_code_change_confirm: boolean;
   blocked: string | null;
   warning: string;
   history: SyncRecord[];
 };
 export type SyncResult = { ok: boolean; result: string; message: string; counts: SyncPlan["counts"]; history: SyncRecord[] };
 export const previewSyncNow = () => request<SyncPlan>("/api/wms/sync-now/preview", { method: "POST", body: "{}" });
-export const sendSyncNow = (confirmRemovals: boolean) =>
-  request<SyncResult>("/api/wms/sync-now", { method: "POST", body: JSON.stringify({ confirm_removals: confirmRemovals }) });
+export const sendSyncNow = (confirmRemovals: boolean, confirmCodeChanges = false) =>
+  request<SyncResult>("/api/wms/sync-now", {
+    method: "POST",
+    body: JSON.stringify({ confirm_removals: confirmRemovals, confirm_code_changes: confirmCodeChanges }),
+  });

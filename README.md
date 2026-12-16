@@ -138,6 +138,8 @@ The dialog reads every material from the WMS web API (the same login as Create i
 
 Send publishes one message, `{"id": ..., "syncType": "full", "barcodes": [...]}`, on `WMS/asm/master/barcode` at QoS 1 without retain, from its own MQTT connection with a unique client id, and waits up to 10 s for the ack on `WMS/asm/master/barcode/ack`. This is only done after the confirmation in that dialog; preview publishes nothing. It refuses to send if the WMS could not be read or returned no barcodes, and if there are removals that were not confirmed. Each forced sync is saved (time, counts, result) and listed in the dialog.
 
+The WMS `Sku` field is a name, not the ASM code. A barcode already in the latest WMS master keeps that master's numeric code. A new barcode gets a code worked out from the WMS id only when material id x 10010, or MaterialSku id x 10010, reproduces every known code; otherwise its code is unknown and Send is blocked, so a name is never sent as `sku`. Send is also blocked when an existing code would change, unless that is confirmed with its own checkbox. Create in WMS no longer writes the entered WMS SKU code into the app's ASM SKU; Match from WMS fills it from the numeric code in the master.
+
 Assumptions: the message `id` is the latest logged WMS master id + 1, or the epoch time in milliseconds when no master id is known. QoS 1 and retain false follow the lab tutorial script, because the MQTT log cannot show the QoS the WMS publishes at (the console subscribes at QoS 0, so stored messages show QoS 0). The ack topic and the shape of the WMS List answer have not been checked against the real WMS.
 
 ## Waves

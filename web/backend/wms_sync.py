@@ -60,6 +60,100 @@ def _children(row: dict) -> list | None:
     return value if isinstance(value, list) else None
 
 
+def _int(value) -> int | None:
+    try:
+        if value is None or isinstance(value, bool):
+            return None
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+CODE_FACTOR = 10010
+
+
+def assign_codes(entries: list[dict], latest: dict | None, old: list[dict]) -> dict:
+    """Give every entry its numeric ASM sku code.
+
+    A barcode already in the latest WMS master keeps that master's code. A new barcode gets a code worked out from
+    the WMS id only when one id rule (material EntityId or MaterialSku Id, times 10010) reproduces every known code.
+    Otherwise the code stays unknown.
+    """
+    old_by = {e["barcode"]: e for e in old}
+    for e in entries:
+        before = old_by.get(e["barcode"])
+        e["code_source"] = "unknown"
+        e["code_note"] = ""
+        if before is not None:
+            e["sku"] = before["sku"]
+            e["code_source"] = "master"
+            if e["uom_missing"] and before["uom"]:
+                e["uom"] = before["uom"]
+            if e["qty_missing"] and before.get("qtyPerUom") is not None:
+                e["qtyPerUom"] = before["qtyPerUom"]
+
+    known = [e for e in entries if e["barcode"] in old_by]
+    rules = {}
+    for rule, key in (("material", "material_id"), ("sku", "sku_id")):
+        checked = 0
+        ok = True
+        for e in known:
+            ident = e[key]
+            if ident is None:
+                ok = False
+                break
+            checked += 1
+            if str(ident * CODE_FACTOR) != old_by[e["barcode"]]["sku"]:
+                ok = False
+                break
+        rules[rule] = {"matches": bool(ok and checked > 0 and latest is not None), "checked": checked}
+
+    matching = [rule for rule in ("material", "sku") if rules[rule]["matches"]]
+    new_entries = [e for e in entries if e["barcode"] not in old_by]
+    chosen = None
+    if len(matching) == 1:
+        chosen = matching[0]
+    elif len(matching) == 2:
+        # Both rules fit the known codes. Use them only if they agree on every new barcode too.
+        key_a, key_b = "material_id", "sku_id"
+        if all(e[key_a] is not None and e[key_a] == e[key_b] for e in new_entries):
+            chosen = "material"
+        elif not new_entries:
+            chosen = "material"
+
+    label = {"material": "material id", "sku": "MaterialSku id"}
+    for e in new_entries:
+        if chosen is None:
+            continue
+        ident = e["material_id" if chosen == "material" else "sku_id"]
+        if ident is None:
+            continue
+        e["sku"] = str(ident * CODE_FACTOR)
+        e["code_source"] = "derived"
+        e["code_note"] = f"new code (worked out from WMS {label[chosen]} {ident})"
+
+    if latest is None:
+        rule_text = "No WMS barcode list is in the MQTT log, so the code rule cannot be checked."
+    elif not known:
+        rule_text = "No barcode is in both the WMS and the latest WMS sync, so the code rule cannot be checked."
+    elif chosen is None and len(matching) == 2:
+        rule_text = "Both id rules fit the known codes but give different codes for the new barcodes, so new codes are not guessed."
+    elif chosen is None:
+        rule_text = (
+            "Neither id rule (material id or MaterialSku id, times 10010) reproduces the known codes "
+            f"(checked against {len(known)} known codes), so new codes are not guessed."
+        )
+    else:
+        rule_text = (
+            f"Code rule confirmed: ASM code = WMS {label[chosen]} x 10010, "
+            f"checked against {rules[chosen]['checked']} known code{'s' if rules[chosen]['checked'] != 1 else ''}."
+        )
+    return {"rule": chosen, "rules": rules, "text": rule_text, "known": len(known)}
+
+    value = _get(row, "MaterialSku", "MaterialSkus")
+    return value if isinstance(value, list) else None
+
+
 def _entries_from_materials(materials: list) -> tuple[list[dict], int]:
     """One entry per SKU barcode. Returns the entries and how many materials had no SKU rows."""
     entries: list[dict] = []
@@ -75,9 +169,14 @@ def _entries_from_materials(materials: list) -> tuple[list[dict], int]:
         for sku in skus:
             if not isinstance(sku, dict):
                 continue
-            code = _text(_get(sku, "Sku"))
-            uom = _text(_get(sku, "UomCode")) or "EA"
-            qty = _get(sku, "QtyPerUom")
+            # The WMS "Sku" field is a name, not the numeric ASM code, so it is kept only for display.
+            name = _text(_get(sku, "Sku"))
+            material_id = _int(_get(material, "EntityId", "Id", "ID", "MaterialId"))
+            sku_id = _int(_get(sku, "Id", "ID", "MaterialSkuId", "EntityId"))
+            uom_raw = _text(_get(sku, "UomCode"))
+            uom = uom_raw or "EA"
+            qty_raw = _get(sku, "QtyPerUom")
+            qty = qty_raw
             try:
                 qty = int(qty) if qty is not None and float(qty).is_integer() else (float(qty) if qty is not None else 1)
             except (TypeError, ValueError):
@@ -90,7 +189,19 @@ def _entries_from_materials(materials: list) -> tuple[list[dict], int]:
                 if not barcode or barcode in seen:
                     continue
                 seen.add(barcode)
-                entries.append({"sku": code, "uom": uom, "barcode": barcode, "qtyPerUom": qty})
+                entries.append(
+                    {
+                        "sku": "",
+                        "name": name,
+                        "uom": uom,
+                        "barcode": barcode,
+                        "qtyPerUom": qty,
+                        "material_id": material_id,
+                        "sku_id": sku_id,
+                        "uom_missing": not uom_raw,
+                        "qty_missing": qty_raw is None,
+                    }
+                )
     return entries, without_children
 
 
@@ -129,7 +240,10 @@ def fetch_barcodes(settings: dict) -> dict:
                     raise SyncError(502, "The WMS material list has no ids, so its barcodes cannot be read")
                 answer = session.call(RETRIEVE_PATH, {"EntityId": entity_id})
                 entity = answer.get("Entity")
-                detailed.append(entity if isinstance(entity, dict) else answer)
+                entity = dict(entity) if isinstance(entity, dict) else dict(answer)
+                if _get(entity, "EntityId", "Id", "ID", "MaterialId") is None:
+                    entity["EntityId"] = entity_id
+                detailed.append(entity)
             entries, still_missing = _entries_from_materials(detailed)
             if still_missing == len(detailed):
                 raise SyncError(502, "The WMS did not return the SKU and barcode rows of its materials")
@@ -188,30 +302,61 @@ def _same(a, b) -> bool:
         return _text(a) == _text(b)
 
 
+def _public(e: dict) -> dict:
+    return {
+        "sku": e["sku"],
+        "uom": e["uom"],
+        "barcode": e["barcode"],
+        "qtyPerUom": e["qtyPerUom"],
+        "name": e.get("name", ""),
+        "code_source": e.get("code_source", ""),
+        "code_note": e.get("code_note", ""),
+    }
+
+
 def build_plan() -> dict:
     settings = db.get_settings()
     fetched = fetch_barcodes(settings)
     entries = fetched["entries"]
     latest, old = _latest_master_full()
+    codes = assign_codes(entries, latest, old)
     old_by = {e["barcode"]: e for e in old}
     new_by = {e["barcode"]: e for e in entries}
-    added = [e for e in entries if e["barcode"] not in old_by]
-    removed = [e for e in old if e["barcode"] not in new_by]
+    added = [_public(e) for e in entries if e["barcode"] not in old_by]
+    removed = [dict(e) for e in old if e["barcode"] not in new_by]
     changed = []
+    code_changes = []
     unchanged = 0
     for e in entries:
         before = old_by.get(e["barcode"])
         if before is None:
             continue
-        if before["sku"] != e["sku"] or before["uom"] != e["uom"] or not _same(before["qtyPerUom"], e["qtyPerUom"]):
-            changed.append({"barcode": e["barcode"], "before": before, "after": e})
+        differs = before["sku"] != e["sku"] or before["uom"] != e["uom"] or not _same(before["qtyPerUom"], e["qtyPerUom"])
+        if differs:
+            item = {"barcode": e["barcode"], "before": before, "after": _public(e)}
+            changed.append(item)
+            if before["sku"] != e["sku"]:
+                code_changes.append(item)
         else:
             unchanged += 1
     sync_id, id_source = next_id(latest)
-    payload = {"id": sync_id, "syncType": "full", "barcodes": entries}
+    unknown = [e for e in entries if not e["sku"] or not str(e["sku"]).isdigit()]
+    payload = {
+        "id": sync_id,
+        "syncType": "full",
+        "barcodes": [{"sku": e["sku"], "uom": e["uom"], "barcode": e["barcode"], "qtyPerUom": e["qtyPerUom"]} for e in entries],
+    }
     blockers = []
     if not entries:
         blockers.append("The WMS returned no barcodes, so nothing will be sent")
+    elif unknown:
+        names = ", ".join((e["barcode"] + (f" ({e['name']})" if e.get("name") else "")) for e in unknown[:5])
+        more = f" and {len(unknown) - 5} more" if len(unknown) > 5 else ""
+        blockers.append(
+            f"The ASM code is unknown for {len(unknown)} barcode{'s' if len(unknown) != 1 else ''}: {names}{more}. "
+            + codes["text"]
+            + " Nothing will be sent, because a name must never be used as the ASM code."
+        )
     return {
         "payload": payload,
         "id_source": id_source,
@@ -229,7 +374,11 @@ def build_plan() -> dict:
         "added": added,
         "removed": removed,
         "changed": changed,
+        "code_changes": code_changes,
+        "unknown_codes": [{"barcode": e["barcode"], "name": e.get("name", "")} for e in unknown],
+        "code_rule": codes,
         "needs_removal_confirm": bool(removed),
+        "needs_code_change_confirm": bool(code_changes),
         "blocked": blockers[0] if blockers else None,
         "warning": "This replaces the ASM's barcode list with what the WMS has now.",
         "topic": MASTER_TOPIC,
@@ -368,10 +517,13 @@ def publish_sync(payload: dict, timeout: float = ACK_TIMEOUT) -> dict:
     return {"result": "rejected", "message": "The ASM rejected the sync" + (f": {ack.get('message')}" if ack.get("message") else ""), "ack": ack}
 
 
-def send(confirm_removals: bool) -> dict:
+def send(confirm_removals: bool, confirm_code_changes: bool = False) -> dict:
     plan = build_plan()
     if plan["blocked"]:
         raise SyncError(409, plan["blocked"])
+    if plan["needs_code_change_confirm"] and not confirm_code_changes:
+        n = len(plan["code_changes"])
+        raise SyncError(409, f"{n} existing ASM code{'s' if n != 1 else ''} would change. Tick the code change confirmation to send.")
     if plan["needs_removal_confirm"] and not confirm_removals:
         n = plan["counts"]["removed"]
         raise SyncError(409, f"{n} barcode{'s' if n != 1 else ''} would be removed from the ASM. Tick the removal confirmation to send.")

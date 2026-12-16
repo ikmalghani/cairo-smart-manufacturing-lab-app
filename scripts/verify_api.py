@@ -823,7 +823,7 @@ def verify_wms(client, web, waves) -> None:
         row = next(r for r in client.get("/api/skus").json()["skus"] if r["id"] == sku_id)
         check(
             "sku row updated",
-            row["wms_entity_id"] == 18 and row["wms_created_at"] and row["asm_sku"] == "140999" and row["asm_description"] == "Kotak 100g" and row["uom"] == "EA" and row["in_asm_list"] is False,
+            row["wms_entity_id"] == 18 and row["wms_created_at"] and row["asm_sku"] == "" and row["asm_description"] == "Kotak 100g" and row["uom"] == "EA" and row["in_asm_list"] is False,
             str(row),
         )
         again = client.post(f"/api/skus/{sku_id}/create-in-wms", json={"wms_sku": "140999"})
@@ -880,12 +880,11 @@ def verify_sync_now(client, web, waves) -> None:
 
     wms = {"children": True, "materials": [], "retrieve_calls": 0}
 
-    def material(eid, sku, barcodes, uom="EA", qty=1):
-        return {
-            "EntityId": eid,
-            "MaterialNumber": sku,
-            "MaterialSku": [{"Sku": sku, "Description": sku, "UomId": 1, "UomCode": uom, "QtyPerUom": qty, "MaterialBarcode": [{"Barcode": b, "Description": ""} for b in barcodes]}],
-        }
+    def material(eid, sku, barcodes, uom="EA", qty=1, sku_id=None):
+        row = {"Sku": sku, "Description": sku, "UomId": 1, "UomCode": uom, "QtyPerUom": qty, "MaterialBarcode": [{"Barcode": b, "Description": ""} for b in barcodes]}
+        if sku_id is not None:
+            row["Id"] = sku_id
+        return {"EntityId": eid, "MaterialNumber": sku, "MaterialSku": [row]}
 
     class Wms(http.server.BaseHTTPRequestHandler):
         def log_message(self, *_a) -> None:
@@ -1041,10 +1040,18 @@ def verify_sync_now(client, web, waves) -> None:
             (web.iso_now(), json.dumps(latest)),
         )
         conn.commit()
+        # Material ids follow the observed rule code = id x 10010 for the known codes.
+        latest["barcodes"][1]["sku"] = "320320"
+        conn.execute("DELETE FROM mqtt_log WHERE topic = 'WMS/asm/master/barcode'")
+        conn.execute(
+            "INSERT INTO mqtt_log (received_at, topic, qos, retain, payload_size, payload_text, payload_base64, truncated) VALUES (?, 'WMS/asm/master/barcode', 0, 0, 10, ?, 0, 0)",
+            (web.iso_now(), json.dumps(latest)),
+        )
+        conn.commit()
         wms["materials"] = [
-            material(1, "140140", ["7622202037634"]),
-            material(2, "320009", ["9551003200001"], uom="EA"),
-            material(3, "500005", ["9551005000005", "9551005000006"]),
+            material(14, "Cookie", ["7622202037634"]),
+            material(32, "Something", ["9551003200001"], uom="EA"),
+            material(50, "New item", ["9551005000005", "9551005000006"]),
         ]
 
         # List includes the child rows.
@@ -1066,6 +1073,13 @@ def verify_sync_now(client, web, waves) -> None:
             preview.text,
         )
         check("sync preview publishes nothing", broker["published"] == [])
+        check(
+            "new barcodes get codes worked out from the material id",
+            [b["sku"] for b in p["payload"]["barcodes"]] == ["140140", "320320", "500500", "500500"]
+            and p["added"][0]["code_note"] == "new code (worked out from WMS material id 50)"
+            and p["code_rule"]["rule"] == "material" and "checked against 2 known codes" in p["code_rule"]["text"],
+            str(p["payload"]["barcodes"]) + str(p["code_rule"]),
+        )
 
         # List without children falls back to Retrieve per material.
         wms["children"] = False
@@ -1127,6 +1141,89 @@ def verify_sync_now(client, web, waves) -> None:
         wms["materials"] = [material(1, "140140", ["7622202037634"])]
         epoch = client.post("/api/wms/sync-now/preview").json()
         check("sync id falls back to epoch", epoch["id_source"] == "epoch milliseconds" and epoch["payload"]["id"] > 1_600_000_000_000 and epoch["latest"] is None, str(epoch))
+
+        # Name-style Sku values with numeric master codes, as on the real WMS.
+        def log_master(payload):
+            conn.execute("DELETE FROM mqtt_log WHERE topic = 'WMS/asm/master/barcode'")
+            conn.execute(
+                "INSERT INTO mqtt_log (received_at, topic, qos, retain, payload_size, payload_text, payload_base64, truncated) VALUES (?, 'WMS/asm/master/barcode', 0, 0, 10, ?, 0, 0)",
+                (web.iso_now(), json.dumps(payload)),
+            )
+            conn.commit()
+
+        real_master = {"id": 181240, "syncType": "full", "barcodes": [
+            {"sku": "130130", "uom": "EA", "barcode": "4987072048511", "qtyPerUom": 1},
+            {"sku": "60060", "uom": "EA", "barcode": "4901301032416", "qtyPerUom": 1},
+            {"sku": "140140", "uom": "EA", "barcode": "7622202037634", "qtyPerUom": 1},
+            {"sku": "200200", "uom": "EA", "barcode": "000", "qtyPerUom": 1},
+        ]}
+        log_master(real_master)
+        wms["children"] = True
+        wms["materials"] = [
+            material(13, "Ammeltz Yoko Yoko Massage Cream (60 g)", ["4987072048511"]),
+            material(6, "Biore Pore Pack Cleansing Strips (10 strips)", ["4901301032416"]),
+            material(14, "Cookie", ["7622202037634"]),
+            material(20, "000", ["000"]),
+        ]
+        same = client.post("/api/wms/sync-now/preview").json()
+        check(
+            "name-style Sku values give 0 changed",
+            same["counts"] == {"wms": 4, "latest": 4, "added": 0, "removed": 0, "changed": 0, "unchanged": 4}
+            and [b["sku"] for b in same["payload"]["barcodes"]] == ["130130", "60060", "140140", "200200"]
+            and same["blocked"] is None,
+            str(same["counts"]) + str(same["payload"]["barcodes"]),
+        )
+
+        # A new item gets its code from the confirmed material id rule.
+        wms["materials"].append(material(21, "Brand new product", ["9551002100021"]))
+        fresh = client.post("/api/wms/sync-now/preview").json()
+        check(
+            "new item derived from the id rule",
+            fresh["counts"]["added"] == 1 and fresh["counts"]["changed"] == 0
+            and fresh["added"][0]["sku"] == "210210"
+            and fresh["added"][0]["code_note"] == "new code (worked out from WMS material id 21)"
+            and fresh["code_rule"]["rule"] == "material" and fresh["code_rule"]["known"] == 4 and fresh["blocked"] is None,
+            str(fresh["added"]) + str(fresh["code_rule"]),
+        )
+        sent_new = client.post("/api/wms/sync-now", json={})
+        check("derived code is sent", sent_new.status_code == 200 and sent_new.json()["payload"]["barcodes"][-1]["sku"] == "210210", sent_new.text)
+
+        # MaterialSku id rule, when the material id does not fit but the MaterialSku id does.
+        wms["materials"] = [
+            material(101, "Ammeltz Yoko Yoko Massage Cream (60 g)", ["4987072048511"], sku_id=13),
+            material(102, "Biore", ["4901301032416"], sku_id=6),
+            material(103, "New", ["9551002100022"], sku_id=7),
+        ]
+        by_sku = client.post("/api/wms/sync-now/preview").json()
+        check(
+            "MaterialSku id rule used when it is the one that fits",
+            by_sku["code_rule"]["rule"] == "sku" and by_sku["added"][0]["sku"] == "70070"
+            and by_sku["added"][0]["code_note"] == "new code (worked out from WMS MaterialSku id 7)",
+            str(by_sku["code_rule"]) + str(by_sku["added"]),
+        )
+
+        # An inconsistent rule: a new item cannot be given a code, so Send is blocked.
+        wms["materials"] = [
+            material(13, "Ammeltz", ["4987072048511"]),
+            material(99, "Biore", ["4901301032416"]),
+            material(21, "Brand new product", ["9551002100021"]),
+        ]
+        before_block = len(broker["published"])
+        bad = client.post("/api/wms/sync-now/preview").json()
+        blocked = client.post("/api/wms/sync-now", json={"confirm_removals": True, "confirm_code_changes": True})
+        check(
+            "inconsistent rule blocks Send",
+            bad["blocked"] and "unknown" in bad["blocked"] and bad["added"][0]["sku"] == ""
+            and blocked.status_code == 409 and len(broker["published"]) == before_block,
+            str(bad["blocked"]) + blocked.text,
+        )
+        check("no name is ever used as a sku", all(b["sku"] == "" or b["sku"].isdigit() for b in bad["payload"]["barcodes"]))
+
+        # No master logged: new codes are unknown.
+        conn.execute("DELETE FROM mqtt_log WHERE topic = 'WMS/asm/master/barcode'")
+        conn.commit()
+        nomaster = client.post("/api/wms/sync-now/preview").json()
+        check("no master means codes are unknown and Send is blocked", nomaster["blocked"] and "unknown" in nomaster["blocked"], str(nomaster["blocked"]))
         check("sync now leaves waves alone", len(waves.sender.published) == wave_published)
         src = (ROOT / "web" / "backend" / "wms_sync.py").read_text()
         check("sync publishes only the master topic", src.count("client.publish(") == 1 and "MASTER_TOPIC, body" in src)

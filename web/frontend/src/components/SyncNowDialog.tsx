@@ -39,6 +39,7 @@ export function SyncNowDialog({ onClose }: { onClose: () => void }) {
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [confirmRemovals, setConfirmRemovals] = useState(false);
+  const [confirmCodes, setConfirmCodes] = useState(false);
   const [result, setResult] = useState<SyncResult | null>(null);
 
   useEffect(() => {
@@ -51,7 +52,7 @@ export function SyncNowDialog({ onClose }: { onClose: () => void }) {
     setBusy(true);
     setError(null);
     try {
-      setResult(await sendSyncNow(confirmRemovals));
+      setResult(await sendSyncNow(confirmRemovals, confirmCodes));
     } catch (err) {
       setError(err instanceof Error ? err.message : "The sync was not sent");
     } finally {
@@ -60,7 +61,8 @@ export function SyncNowDialog({ onClose }: { onClose: () => void }) {
   }
 
   const needsTick = Boolean(plan?.needs_removal_confirm);
-  const ready = plan !== null && !plan.blocked && (!needsTick || confirmRemovals) && !result;
+  const needsCodeTick = Boolean(plan?.needs_code_change_confirm);
+  const ready = plan !== null && !plan.blocked && (!needsTick || confirmRemovals) && (!needsCodeTick || confirmCodes) && !result;
   const changes = plan ? plan.counts.added + plan.counts.removed + plan.counts.changed : 0;
 
   return (
@@ -115,8 +117,8 @@ export function SyncNowDialog({ onClose }: { onClose: () => void }) {
                     <tr key={"a" + row.barcode} className="border-b border-[rgba(237,237,237,0.08)]">
                       <td className="px-3 py-2 text-secondary">Added</td>
                       <td className="num px-3 py-2">{row.barcode}</td>
-                      <td className="num px-3 py-2">{row.sku}</td>
-                      <td className="num px-3 py-2">{row.uom}</td>
+                      <td className="num px-3 py-2">{row.sku || "code unknown"}</td>
+                      <td className="px-3 py-2 text-secondary">{row.code_note || row.uom}</td>
                     </tr>
                   ))}
                   {plan.changed.map((row) => (
@@ -152,6 +154,25 @@ export function SyncNowDialog({ onClose }: { onClose: () => void }) {
             </label>
           ) : null}
           <p className="text-[13px] text-muted">The WMS keeps running its own full sync about every 30 minutes.</p>
+          {needsCodeTick ? (
+            <div className="flex flex-col gap-2">
+              <p className="text-[13px] text-ink">
+                {plan.code_changes.length} existing ASM code{plan.code_changes.length === 1 ? "" : "s"} would change:
+              </p>
+              <ul className="flex flex-col gap-1 text-[13px]">
+                {plan.code_changes.map((row) => (
+                  <li key={row.barcode} className="num">
+                    {row.barcode}: {row.before.sku} → {row.after.sku}
+                  </li>
+                ))}
+              </ul>
+              <label className="flex items-start gap-2 text-[13px]">
+                <input type="checkbox" className="mt-0.5" checked={confirmCodes} onChange={(event) => setConfirmCodes(event.target.checked)} />
+                <span>Change these existing ASM codes</span>
+              </label>
+            </div>
+          ) : null}
+          {plan.code_rule ? <p className="text-[13px] text-secondary">{plan.code_rule.text}</p> : null}
           {plan.blocked ? <Notice tone="err">{plan.blocked}</Notice> : null}
           <History rows={plan.history} />
         </>
