@@ -232,7 +232,10 @@ export const uploadDataset = (skuId: number, files: File[]) => {
   for (const file of files) body.append("files", file);
   return request<UploadResult>(`/api/skus/${skuId}/dataset/upload`, { method: "POST", body });
 };
+export type GrowJob = { job_id: string; sku_id: number; state: "running" | "done" | "failed"; done: number; total: number; made: number; sources: number; error: string | null };
+export const currentGrowJob = (skuId: number) => request<{ job: GrowJob | null }>(`/api/skus/${skuId}/dataset/grow`);
+export const growJobStatus = (jobId: string) => request<GrowJob>(`/api/dataset/grow/${jobId}`);
 export type GrowResult = { made: number; sources: number; originals: number; originals_boxed: number; copies: number };
 export const growDataset = (skuId: number, copies: number) =>
-  request<GrowResult>(`/api/skus/${skuId}/dataset/grow`, { method: "POST", body: JSON.stringify({ copies }) });
+  request<GrowJob>(`/api/skus/${skuId}/dataset/grow`, { method: "POST", body: JSON.stringify({ copies }) });
 export const removeCopies = (skuId: number) => request<{ removed: number }>(`/api/skus/${skuId}/dataset/copies`, { method: "DELETE" });

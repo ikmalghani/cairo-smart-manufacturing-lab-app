@@ -146,7 +146,7 @@ const SECTIONS: Section[] = [
           <>Each thumbnail shows <B>Boxed</B> or <B>Not boxed</B>. Only boxed frames are used for training.</>,
           <><B>Upload dataset</B> adds images to the selected product. Choose jpg or png images, or a .zip. A zip can be a YOLO dataset (images and labels folders, optionally data.yaml or classes.txt) or just images.</>,
           <>A YOLO label gives the frame its box. If a label file has several boxes, the box whose class matches the product is used, otherwise the largest. Images without labels come in not boxed. Duplicates and files that are not images are skipped. The result says how many were added, boxed and skipped.</>,
-          <><B>Grow dataset</B> makes copies of the boxed frames with small changes: flip, small rotation, scale and shift, brightness, contrast, colour, blur and noise. The box moves with the image. Choose 2, 3 or 5 copies per frame (default 3).</>,
+          <><B>Grow dataset</B> makes copies of the boxed frames with small changes: flip, small rotation, scale and shift, brightness, contrast, colour, blur and noise. The box moves with the image. Choose 2, 3 or 5 copies per frame (default 3). It runs in the background, and the button shows the progress, for example <B>Growing 12 of 90</B>.</>,
           <>Copies are tagged <B>Copy</B> and are not used to make more copies. <B>Remove copies</B> deletes all copies of the product. Deleting an original frame also deletes its copies. Uploaded and copied frames are used for training like captured frames.</>,
           <>The README suggests about 30 to 50 labelled frames per product before the model is useful.</>,
         ],

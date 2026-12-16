@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
+import concurrent.futures.process
+import uuid
 import csv
 import io
 import json
@@ -2173,13 +2176,20 @@ async def upload_dataset(sku_id: int, files: list[UploadFile] = File(...)) -> di
     sku = conn.execute("SELECT * FROM skus WHERE id = ?", (sku_id,)).fetchone()
     if sku is None:
         raise HTTPException(404, "SKU was not found")
+    raw_files = [(upload.filename or "file", await upload.read()) for upload in files]
+    return await asyncio.to_thread(_upload_dataset_sync, sku_id, raw_files)
+
+
+def _upload_dataset_sync(sku_id: int, files: list[tuple[str, bytes]]) -> dict:
+    conn = db.get_conn()
+    sku = conn.execute("SELECT * FROM skus WHERE id = ?", (sku_id,)).fetchone()
+    if sku is None:
+        raise HTTPException(404, "SKU was not found")
     items: list[tuple[str, bytes]] = []
     labels: dict[str, str] = {}
     names: list[str] = []
     skipped: list[dict] = []
-    for upload in files:
-        data = await upload.read()
-        name = upload.filename or "file"
+    for name, data in files:
         if len(data) > dataset.MAX_FILE_BYTES and not name.lower().endswith(".zip"):
             skipped.append({"file": name, "reason": "larger than 25 MB"})
             continue
@@ -2271,36 +2281,116 @@ def dataset_counts(sku_id: int) -> dict:
     return _dataset_counts(sku_id)
 
 
+# Grow dataset jobs. The image work runs in one separate worker process, so it never holds the GIL of the console
+# process. The worker only reads source images and returns JPEG bytes; all SQLite writes are done here in the main
+# process, on its own connection, so there is never a second process writing the database.
+_grow_pool: concurrent.futures.ProcessPoolExecutor | None = None
+_grow_jobs: dict[str, dict] = {}
+_grow_lock = threading.Lock()
+
+
+def _grow_executor() -> concurrent.futures.ProcessPoolExecutor:
+    global _grow_pool
+    if _grow_pool is None:
+        _grow_pool = concurrent.futures.ProcessPoolExecutor(max_workers=1)
+    return _grow_pool
+
+
+def _grow_worker(job: dict, tasks: list[tuple[int, str, list[float], int]]) -> None:
+    conn = db.connect()
+    try:
+        pool = _grow_executor()
+        for source_id, path, box, seed in tasks:
+            if conn.execute("SELECT id FROM samples WHERE id = ?", (source_id,)).fetchone() is None:
+                job["done"] += 1
+                continue
+            future = pool.submit(dataset.make_copy, path, box, seed)
+            try:
+                jpeg, new_box = future.result()
+            except concurrent.futures.process.BrokenProcessPool:
+                global _grow_pool
+                _grow_pool = None
+                raise
+            if jpeg is None:
+                job["unreadable"] += 1
+            elif new_box is not None:
+                _store_frame(conn, job["sku_id"], jpeg, new_box, dataset.content_hash(jpeg), "augmented", source_id)
+                conn.commit()
+                job["made"] += 1
+            job["done"] += 1
+        job["state"] = "done"
+    except Exception as exc:  # noqa: BLE001
+        job["state"] = "failed"
+        job["error"] = f"Grow dataset failed ({type(exc).__name__}: {exc})"
+    finally:
+        job["finished_at"] = iso_now()
+        conn.close()
+
+
+def _grow_public(job: dict) -> dict:
+    out = {k: job[k] for k in ("job_id", "sku_id", "state", "done", "total", "made", "sources", "copies_per_frame", "unreadable", "error")}
+    if job["state"] != "running":
+        out.update(_dataset_counts(job["sku_id"]))
+    return out
+
+
 @app.post("/api/skus/{sku_id}/dataset/grow")
 def grow_dataset(sku_id: int, body: GrowIn | None = None) -> dict:
-    """Make augmented copies of the boxed original frames of one product. Copies are never used as sources."""
+    """Start a background job that makes augmented copies of the boxed original frames. Returns the job at once."""
     copies = (body or GrowIn()).copies
     conn = db.get_conn()
     if conn.execute("SELECT id FROM skus WHERE id = ?", (sku_id,)).fetchone() is None:
         raise HTTPException(404, "SKU was not found")
-    sources = conn.execute(
-        "SELECT * FROM samples WHERE sku_id = ? AND source_id IS NULL AND bbox IS NOT NULL ORDER BY id", (sku_id,)
-    ).fetchall()
-    made = 0
-    failed = 0
-    for source in sources:
-        try:
-            image = dataset.open_image(Path(source["image_path"]).read_bytes())
-        except (OSError, ValueError):
-            failed += 1
-            continue
-        box = json.loads(source["bbox"])
-        existing = conn.execute("SELECT COUNT(*) FROM samples WHERE source_id = ?", (source["id"],)).fetchone()[0]
-        for n in range(copies):
-            seed = source["id"] * 1000 + existing + n
-            out, new_box, _used = dataset.augment(image, box, seed)
-            if not (new_box[2] - new_box[0] >= 0.01 and new_box[3] - new_box[1] >= 0.01):
-                continue
-            jpeg = dataset.to_jpeg(out)
-            _store_frame(conn, sku_id, jpeg, new_box, dataset.content_hash(jpeg), "augmented", source["id"])
-            made += 1
-    conn.commit()
-    return {"made": made, "sources": len(sources), "unreadable": failed, "copies_per_frame": copies, **_dataset_counts(sku_id)}
+    with _grow_lock:
+        for job in _grow_jobs.values():
+            if job["sku_id"] == sku_id and job["state"] == "running":
+                raise HTTPException(409, "Grow dataset is already running for this product")
+        sources = conn.execute(
+            "SELECT * FROM samples WHERE sku_id = ? AND source_id IS NULL AND bbox IS NOT NULL ORDER BY id", (sku_id,)
+        ).fetchall()
+        tasks = []
+        for source in sources:
+            box = json.loads(source["bbox"])
+            existing = conn.execute("SELECT COUNT(*) FROM samples WHERE source_id = ?", (source["id"],)).fetchone()[0]
+            for n in range(copies):
+                tasks.append((source["id"], source["image_path"], box, source["id"] * 1000 + existing + n))
+        job = {
+            "job_id": uuid.uuid4().hex[:12],
+            "sku_id": sku_id,
+            "state": "running" if tasks else "done",
+            "done": 0,
+            "total": len(tasks),
+            "made": 0,
+            "sources": len(sources),
+            "copies_per_frame": copies,
+            "unreadable": 0,
+            "error": None,
+        }
+        _grow_jobs[job["job_id"]] = job
+        # keep the list small
+        finished = [k for k, v in _grow_jobs.items() if v["state"] != "running"]
+        for k in finished[:-20]:
+            _grow_jobs.pop(k, None)
+    if tasks:
+        threading.Thread(target=_grow_worker, args=(job, tasks), daemon=True, name="grow-dataset").start()
+    return _grow_public(job)
+
+
+@app.get("/api/skus/{sku_id}/dataset/grow")
+def grow_dataset_current(sku_id: int) -> dict:
+    """The running grow job for this product, or the latest finished one, so a reloaded page can pick it up."""
+    jobs = [j for j in _grow_jobs.values() if j["sku_id"] == sku_id]
+    running = [j for j in jobs if j["state"] == "running"]
+    job = running[-1] if running else (jobs[-1] if jobs else None)
+    return {"job": _grow_public(job) if job else None}
+
+
+@app.get("/api/dataset/grow/{job_id}")
+def grow_dataset_status(job_id: str) -> dict:
+    job = _grow_jobs.get(job_id)
+    if job is None:
+        raise HTTPException(404, "Grow job was not found")
+    return _grow_public(job)
 
 
 @app.delete("/api/skus/{sku_id}/dataset/copies")

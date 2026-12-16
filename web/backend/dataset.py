@@ -14,7 +14,7 @@ import random
 import zipfile
 from pathlib import PurePosixPath
 
-from PIL import Image, ImageEnhance, ImageFilter, ImageOps
+from PIL import Image, ImageChops, ImageEnhance, ImageFilter, ImageOps
 
 IMAGE_EXT = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
 MAX_FILE_BYTES = 25 * 1024 * 1024
@@ -147,6 +147,19 @@ def _clamp(v: float) -> float:
     return min(1.0, max(0.0, v))
 
 
+def add_noise(img: Image.Image, sigma: float, seed: int) -> Image.Image:
+    """Add gaussian noise (one value per pixel, shared by R, G and B), vectorised."""
+    noise = Image.effect_noise(img.size, sigma)
+    # effect_noise is not seedable; shuffle rows/columns deterministically from the seed so copies stay reproducible.
+    rng = random.Random(seed)
+    if rng.random() < 0.5:
+        noise = ImageOps.mirror(noise)
+    if rng.random() < 0.5:
+        noise = ImageOps.flip(noise)
+    noise_rgb = Image.merge("RGB", (noise, noise, noise))
+    return ImageChops.add(img, noise_rgb, 1.0, -128)
+
+
 def augment(image: Image.Image, box: list[float], seed: int) -> tuple[Image.Image, list[float], list[str]]:
     """One randomised copy. The box is transformed with the image and stays axis-aligned."""
     rng = random.Random(seed)
@@ -201,16 +214,25 @@ def augment(image: Image.Image, box: list[float], seed: int) -> tuple[Image.Imag
         img = img.filter(ImageFilter.GaussianBlur(rng.uniform(0.4, 1.2)))
         used.append("blur")
     if rng.random() < 0.4:
-        noise_rng = rng
-        px = img.load()
-        w, h = img.size
-        sigma = noise_rng.uniform(4, 12)
-        step = 1
-        for yy in range(0, h, step):
-            for xx in range(0, w, step):
-                r, g, bch = px[xx, yy]
-                n = int(noise_rng.gauss(0, sigma))
-                px[xx, yy] = (min(255, max(0, r + n)), min(255, max(0, g + n)), min(255, max(0, bch + n)))
+        # Same noise value added to R, G and B of a pixel, as before, but done with Pillow in C instead of a
+        # pure-Python per-pixel loop (which held the GIL and stalled every other request).
+        sigma = rng.uniform(4, 12)
+        img = add_noise(img, sigma, rng.randrange(1 << 30))
         used.append("noise")
     box_out = [round(_clamp(x1), 6), round(_clamp(y1), 6), round(_clamp(x2), 6), round(_clamp(y2), 6)]
     return img, box_out, used
+
+
+def make_copy(image_path: str, box: list[float], seed: int) -> tuple[bytes | None, list[float] | None]:
+    """Runs in the grow worker process: make one augmented copy and return its JPEG bytes and box."""
+    try:
+        image = open_image(Path(image_path).read_bytes())
+    except (OSError, ValueError):
+        return None, None
+    out, new_box, _used = augment(image, box, seed)
+    if not (new_box[2] - new_box[0] >= 0.01 and new_box[3] - new_box[1] >= 0.01):
+        return b"", None
+    return to_jpeg(out), new_box
+
+
+from pathlib import Path  # noqa: E402

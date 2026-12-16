@@ -1,13 +1,29 @@
 import { Camera, Trash2, Upload } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type ImgHTMLAttributes } from "react";
 import { useOutletContext } from "react-router-dom";
-import { ApiError, captureFrame, createSku, growDataset, removeCopies, uploadDataset, deleteSample, listModels, listSamples, listSkus } from "../api";
+import { ApiError, captureFrame, createSku, currentGrowJob, growDataset, growJobStatus, removeCopies, uploadDataset, deleteSample, listModels, listSamples, listSkus } from "../api";
 import { AnnotationEditor } from "../components/AnnotationEditor";
 import { CreateInWmsDialog, WmsBadges } from "../components/CreateInWmsDialog";
 import type { OutletContext } from "../components/Shell";
 import { TrainPanel } from "../components/TrainPanel";
 import { Button, Field, Notice, SelectInput, TextInput } from "../components/ui";
 import type { Sample, Sku, WorkerModel } from "../types";
+import type { GrowJob } from "../api";
+
+function RetryImage(props: ImgHTMLAttributes<HTMLImageElement> & { src: string }) {
+  const [attempt, setAttempt] = useState(0);
+  useEffect(() => setAttempt(0), [props.src]);
+  const src = attempt === 0 ? props.src : `${props.src}${props.src.includes("?") ? "&" : "?"}retry=${attempt}`;
+  return (
+    <img
+      {...props}
+      src={src}
+      onError={() => {
+        if (attempt < 4) window.setTimeout(() => setAttempt((n) => n + 1), 800 * (attempt + 1));
+      }}
+    />
+  );
+}
 
 function timeOf(value: string) {
   return value.length >= 19 ? value.slice(11, 19) : value;
@@ -28,6 +44,8 @@ export function CapturePage() {
   const [copies, setCopies] = useState(3);
   const [datasetNote, setDatasetNote] = useState<string | null>(null);
   const uploadRef = useRef<HTMLInputElement>(null);
+  const [growJob, setGrowJob] = useState<GrowJob | null>(null);
+  const growing = growJob?.state === "running";
   const { status } = useOutletContext<OutletContext>();
 
   async function loadSkus(prefer?: number) {
@@ -128,21 +146,49 @@ export function CapturePage() {
     }
   }
 
+  const followGrow = async (job: GrowJob, id: number) => {
+    setGrowJob(job);
+    let current = job;
+    while (current.state === "running") {
+      await new Promise((resolve) => window.setTimeout(resolve, 700));
+      try {
+        current = await growJobStatus(current.job_id);
+      } catch {
+        continue;
+      }
+      setGrowJob(current);
+    }
+    await loadSamples(id).catch(() => undefined);
+    if (current.state === "failed") setError(current.error || "Grow dataset failed");
+    else setDatasetNote(`${current.made} copies made from ${current.sources} boxed frames`);
+  };
+
   async function onGrow() {
     if (skuId == null) return;
-    setBusy(true);
     setError(null);
     setDatasetNote(null);
     try {
-      const result = await growDataset(skuId, copies);
-      await loadSamples(skuId);
-      setDatasetNote(`${result.made} copies made from ${result.sources} boxed frames`);
+      const job = await growDataset(skuId, copies);
+      await followGrow(job, skuId);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not grow the dataset");
-    } finally {
-      setBusy(false);
     }
   }
+
+  // After a reload, pick up a grow job that is still running for this product.
+  useEffect(() => {
+    if (skuId == null) return;
+    let stale = false;
+    currentGrowJob(skuId)
+      .then((data) => {
+        if (!stale && data.job && data.job.state === "running") void followGrow(data.job, skuId);
+      })
+      .catch(() => undefined);
+    return () => {
+      stale = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [skuId]);
 
   async function onRemoveCopies() {
     if (skuId == null) return;
@@ -287,8 +333,8 @@ export function CapturePage() {
                 ))}
               </SelectInput>
             </label>
-            <Button type="button" tone="quiet" onClick={() => void onGrow()} disabled={busy || skuId == null || boxedOriginals === 0}>
-              Grow dataset
+            <Button type="button" tone="quiet" onClick={() => void onGrow()} disabled={busy || growing || skuId == null || boxedOriginals === 0}>
+              {growing && growJob ? `Growing ${growJob.done} of ${growJob.total}` : "Grow dataset"}
             </Button>
             {copyCount > 0 ? (
               <Button type="button" tone="quiet" onClick={() => void onRemoveCopies()} disabled={busy}>
@@ -308,7 +354,7 @@ export function CapturePage() {
                   aria-label={`Open frame from ${timeOf(sample.created_at)}`}
                 >
                   <div className="relative aspect-video bg-sidebar">
-                    <img src={sample.image_url} alt="" loading="lazy" className="h-full w-full object-cover" />
+                    <RetryImage src={sample.image_url} alt="" loading="lazy" className="h-full w-full object-cover" />
                     {sample.bbox ? (
                       <div
                         className="absolute border border-signal"

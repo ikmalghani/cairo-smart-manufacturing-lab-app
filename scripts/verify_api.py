@@ -2179,7 +2179,18 @@ def verify_train_polling(client, web) -> None:
         # box one loose image so it is a source, then grow
         loose = [m for m in frames.values() if not m["bbox"]]
         client.put(f"/api/samples/{loose[0]['id']}", json={"bbox": [0.2, 0.3, 0.4, 0.6]})
-        grown = client.post(f"/api/skus/{ds_id}/dataset/grow", json={"copies": 3}).json()
+        started = client.post(f"/api/skus/{ds_id}/dataset/grow", json={"copies": 3})
+        job = started.json()
+        check("grow returns a job at once", started.status_code == 200 and job.get("job_id") and job["total"] == 9, started.text)
+        second = client.post(f"/api/skus/{ds_id}/dataset/grow", json={"copies": 3})
+        check("second grow job for the same product refused while running", second.status_code == 409 or job["state"] == "done", second.text)
+        deadline = time.time() + 120
+        while job["state"] == "running" and time.time() < deadline:
+            time.sleep(0.2)
+            job = client.get(f"/api/dataset/grow/{job['job_id']}").json()
+        grown = job
+        current = client.get(f"/api/skus/{ds_id}/dataset/grow").json()["job"]
+        check("grow job completes via status polling", job["state"] == "done" and job["done"] == 9 and current and current["job_id"] == job["job_id"], str(job))
         after = client.get("/api/samples", params={"sku_id": ds_id}).json()["samples"]
         copies = [m for m in after if m.get("source_id") is not None]
         valid = all(m["bbox"] and 0 <= m["bbox"][0] < m["bbox"][2] <= 1 and 0 <= m["bbox"][1] < m["bbox"][3] <= 1 for m in copies)
@@ -2189,6 +2200,10 @@ def verify_train_polling(client, web) -> None:
             str((grown, len(copies))),
         )
         again = client.post(f"/api/skus/{ds_id}/dataset/grow", json={"copies": 2}).json()
+        deadline = time.time() + 120
+        while again["state"] == "running" and time.time() < deadline:
+            time.sleep(0.2)
+            again = client.get(f"/api/dataset/grow/{again['job_id']}").json()
         check("grow does not use copies as sources", again["sources"] == 3 and again["made"] == 6, str(again))
         import dataset as ds_mod
 
@@ -2213,6 +2228,33 @@ def verify_train_polling(client, web) -> None:
         check("delete source cascades to its copies", deleted.get("copies_removed") == 5 and not any(m.get("source_id") == src or m["id"] == src for m in left), str(deleted))
         removed = client.delete(f"/api/skus/{ds_id}/dataset/copies").json()
         left = client.get("/api/samples", params={"sku_id": ds_id}).json()["samples"]
+        import dataset as ds_speed
+
+        big = PILImage.new("RGB", (1280, 720), (100, 120, 140))
+        t0 = time.perf_counter()
+        ds_speed.add_noise(big, 8, 3)
+        noise_s = time.perf_counter() - t0
+        check("noise on a 1280x720 frame is fast", noise_s < 0.5, f"{noise_s:.3f}s")
+        # A slow-ish job on larger frames: a second job is refused, and other requests stay quick.
+        slow_id = client.post("/api/skus", json={"sku": "ds_slow", "name": "Slow", "barcode": "9551000000998", "uom": "EA"}).json()["id"]
+        client.post(f"/api/skus/{slow_id}/dataset/upload", files=[("files", (f"s{i}.jpg", jpeg_bytes((i * 20, 80, 160), (1280, 720)), "image/jpeg")) for i in range(6)])
+        for m in client.get("/api/samples", params={"sku_id": slow_id}).json()["samples"]:
+            client.put(f"/api/samples/{m['id']}", json={"bbox": [0.2, 0.2, 0.6, 0.6]})
+        slow = client.post(f"/api/skus/{slow_id}/dataset/grow", json={"copies": 5}).json()
+        dup = client.post(f"/api/skus/{slow_id}/dataset/grow", json={"copies": 5})
+        worst = 0.0
+        polls = 0
+        while client.get(f"/api/dataset/grow/{slow['job_id']}").json()["state"] == "running" and polls < 600:
+            t0 = time.perf_counter()
+            h = client.get("/api/health")
+            worst = max(worst, time.perf_counter() - t0)
+            polls += 1
+            time.sleep(0.05)
+        finished = client.get(f"/api/dataset/grow/{slow['job_id']}").json()
+        check("second grow job refused with 409 while running", dup.status_code == 409, dup.text)
+        check("health stays quick while grow runs", h.status_code == 200 and worst < 1.0 and polls > 0, f"worst {worst:.3f}s over {polls} polls")
+        check("slow grow job finished", finished["state"] == "done" and finished["made"] == 30, str(finished))
+        client.delete(f"/api/skus/{slow_id}")
         check("remove copies", removed["removed"] == 10 and all(m.get("source_id") is None for m in left) and len(left) == 4, str((removed, len(left))))
         client.delete(f"/api/skus/{ds_id}")
 
