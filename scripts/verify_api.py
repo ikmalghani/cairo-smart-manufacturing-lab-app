@@ -2143,6 +2143,79 @@ def verify_train_polling(client, web) -> None:
         conn.commit()
         sample_id = cur.lastrowid
         boxed = client.put(f"/api/samples/{sample_id}", json={"bbox": [0.1, 0.1, 0.5, 0.5]})
+        # Dataset upload and Grow dataset.
+        from PIL import Image as PILImage
+
+        def jpeg_bytes(color, size=(64, 48)):
+            buf = io.BytesIO()
+            PILImage.new("RGB", size, color).save(buf, format="JPEG")
+            return buf.getvalue()
+
+        ds_id = client.post("/api/skus", json={"sku": "ds_prod", "name": "Dataset product", "barcode": "9551000000999", "uom": "EA"}).json()["id"]
+        a, bimg = jpeg_bytes((200, 10, 10)), jpeg_bytes((10, 200, 10))
+        up = client.post(
+            f"/api/skus/{ds_id}/dataset/upload",
+            files=[("files", ("a.jpg", a, "image/jpeg")), ("files", ("b.png", bimg, "image/png")), ("files", ("c.txt", b"x", "text/plain"))],
+        ).json()
+        check("upload loose images", up["added"] == 2 and up["boxed"] == 0 and up["skipped"] == 1, str(up))
+        dup = client.post(f"/api/skus/{ds_id}/dataset/upload", files=[("files", ("a2.jpg", a, "image/jpeg"))]).json()
+        check("upload dedupe by content hash", dup["added"] == 0 and dup["skipped_reasons"].get("already uploaded") == 1, str(dup))
+        zbuf = io.BytesIO()
+        with zipfile.ZipFile(zbuf, "w") as z:
+            z.writestr("data.yaml", "names: [other, ds_prod]\n")
+            z.writestr("images/train/z1.jpg", jpeg_bytes((10, 10, 200)))
+            z.writestr("labels/train/z1.txt", "0 0.5 0.5 0.8 0.8\n1 0.25 0.5 0.3 0.4\n")
+            z.writestr("images/train/z2.jpg", jpeg_bytes((200, 200, 10)))
+            z.writestr("labels/train/z2.txt", "0 0.5 0.5 0.2 0.2\n0 0.3 0.3 0.6 0.6\n")
+            z.writestr("images/train/z3.jpg", jpeg_bytes((90, 90, 90)))
+        zu = client.post(f"/api/skus/{ds_id}/dataset/upload", files=[("files", ("set.zip", zbuf.getvalue(), "application/zip"))]).json()
+        frames = {m["id"]: m for m in client.get("/api/samples", params={"sku_id": ds_id}).json()["samples"]} if True else {}
+        boxes = sorted([tuple(round(v, 3) for v in m["bbox"]) for m in frames.values() if m["bbox"]])
+        check(
+            "upload YOLO zip with labels",
+            zu["added"] == 3 and zu["boxed"] == 2 and zu["several_boxes"] == 1 and boxes == [(0.0, 0.0, 0.6, 0.6), (0.1, 0.3, 0.4, 0.7)],
+            str((zu, boxes)),
+        )
+        # box one loose image so it is a source, then grow
+        loose = [m for m in frames.values() if not m["bbox"]]
+        client.put(f"/api/samples/{loose[0]['id']}", json={"bbox": [0.2, 0.3, 0.4, 0.6]})
+        grown = client.post(f"/api/skus/{ds_id}/dataset/grow", json={"copies": 3}).json()
+        after = client.get("/api/samples", params={"sku_id": ds_id}).json()["samples"]
+        copies = [m for m in after if m.get("source_id") is not None]
+        valid = all(m["bbox"] and 0 <= m["bbox"][0] < m["bbox"][2] <= 1 and 0 <= m["bbox"][1] < m["bbox"][3] <= 1 for m in copies)
+        check(
+            "grow creates N copies per boxed original with valid boxes",
+            grown["made"] == 9 and grown["sources"] == 3 and len(copies) == 9 and valid and grown["originals"] == 5,
+            str((grown, len(copies))),
+        )
+        again = client.post(f"/api/skus/{ds_id}/dataset/grow", json={"copies": 2}).json()
+        check("grow does not use copies as sources", again["sources"] == 3 and again["made"] == 6, str(again))
+        import dataset as ds_mod
+
+        base = PILImage.new("RGB", (100, 80), (0, 0, 0))
+        import random as random_mod
+
+        sequence = iter([0.1, 0.9, 0.9, 0.9, 0.9, 0.9])
+        real_random = random_mod.Random.random
+        real_uniform = random_mod.Random.uniform
+        random_mod.Random.random = lambda self: next(sequence, 0.9)
+        random_mod.Random.uniform = lambda self, a, b: 1.0 if (a, b) == (0.85, 1.15) else (0.0 if a < 0 < b else real_uniform(self, a, b))
+        try:
+            _img, fb, used = ds_mod.augment(base, [0.2, 0.3, 0.4, 0.6], 1)
+        finally:
+            random_mod.Random.random = real_random
+            random_mod.Random.uniform = real_uniform
+        flipped_seen = used == ["flip"] and abs(fb[0] - 0.6) < 1e-6 and abs(fb[2] - 0.8) < 1e-6 and fb[1] == 0.3 and fb[3] == 0.6
+        check("flip transforms the box correctly", flipped_seen)
+        src = loose[0]["id"]
+        deleted = client.delete(f"/api/samples/{src}").json()
+        left = client.get("/api/samples", params={"sku_id": ds_id}).json()["samples"]
+        check("delete source cascades to its copies", deleted.get("copies_removed") == 5 and not any(m.get("source_id") == src or m["id"] == src for m in left), str(deleted))
+        removed = client.delete(f"/api/skus/{ds_id}/dataset/copies").json()
+        left = client.get("/api/samples", params={"sku_id": ds_id}).json()["samples"]
+        check("remove copies", removed["removed"] == 10 and all(m.get("source_id") is None for m in left) and len(left) == 4, str((removed, len(left))))
+        client.delete(f"/api/skus/{ds_id}")
+
         check("box saved on an unmarked frame", boxed.status_code == 200 and boxed.json()["bbox"] == [0.1, 0.1, 0.5, 0.5], boxed.text)
         adjusted = client.put(f"/api/samples/{sample_id}", json={"bbox": [0.2, 0.15, 0.6, 0.55]})
         again = client.put(f"/api/samples/{sample_id}", json={"bbox": [0.25, 0.15, 0.6, 0.5]})

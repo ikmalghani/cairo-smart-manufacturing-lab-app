@@ -167,6 +167,10 @@ def init(conn: sqlite3.Connection) -> None:
     _add_column(conn, "skus", "asm_description", "TEXT NOT NULL DEFAULT ''")
     _add_column(conn, "skus", "wms_entity_id", "INTEGER")
     _add_column(conn, "skus", "wms_created_at", "TEXT")
+    # Dataset upload and grow: content hash for dedupe, and copies made by Grow dataset point to their source frame.
+    _add_column(conn, "samples", "content_hash", "TEXT")
+    _add_column(conn, "samples", "source_id", "INTEGER")
+    _add_column(conn, "samples", "origin", "TEXT NOT NULL DEFAULT 'capture'")
     _drop_synthetic_column(conn, "telemetry")
     _drop_synthetic_column(conn, "trials")
     conn.execute(

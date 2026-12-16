@@ -218,3 +218,21 @@ export type UpdateInWmsPlan = {
 export const previewUpdateInWms = (id: number) => request<UpdateInWmsPlan>(`/api/skus/${id}/update-in-wms`);
 export const updateInWms = (id: number) =>
   request<{ ok: boolean; entity_id: number; note: string }>(`/api/skus/${id}/update-in-wms`, { method: "POST", body: "{}" });
+
+export type UploadResult = {
+  added: number;
+  boxed: number;
+  unboxed: number;
+  skipped: number;
+  skipped_reasons: Record<string, number>;
+  several_boxes: number;
+};
+export const uploadDataset = (skuId: number, files: File[]) => {
+  const body = new FormData();
+  for (const file of files) body.append("files", file);
+  return request<UploadResult>(`/api/skus/${skuId}/dataset/upload`, { method: "POST", body });
+};
+export type GrowResult = { made: number; sources: number; originals: number; originals_boxed: number; copies: number };
+export const growDataset = (skuId: number, copies: number) =>
+  request<GrowResult>(`/api/skus/${skuId}/dataset/grow`, { method: "POST", body: JSON.stringify({ copies }) });
+export const removeCopies = (skuId: number) => request<{ removed: number }>(`/api/skus/${skuId}/dataset/copies`, { method: "DELETE" });

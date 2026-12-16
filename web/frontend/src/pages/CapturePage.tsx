@@ -1,7 +1,7 @@
-import { Camera, Trash2 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { Camera, Trash2, Upload } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
 import { useOutletContext } from "react-router-dom";
-import { ApiError, captureFrame, createSku, deleteSample, listModels, listSamples, listSkus } from "../api";
+import { ApiError, captureFrame, createSku, growDataset, removeCopies, uploadDataset, deleteSample, listModels, listSamples, listSkus } from "../api";
 import { AnnotationEditor } from "../components/AnnotationEditor";
 import { CreateInWmsDialog, WmsBadges } from "../components/CreateInWmsDialog";
 import type { OutletContext } from "../components/Shell";
@@ -25,6 +25,9 @@ export function CapturePage() {
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [wmsOpen, setWmsOpen] = useState(false);
+  const [copies, setCopies] = useState(3);
+  const [datasetNote, setDatasetNote] = useState<string | null>(null);
+  const uploadRef = useRef<HTMLInputElement>(null);
   const { status } = useOutletContext<OutletContext>();
 
   async function loadSkus(prefer?: number) {
@@ -98,7 +101,62 @@ export function CapturePage() {
 
   async function onDeleteFrame(sample: Sample) {
     await deleteSample(sample.id);
-    setSamples((current) => current.filter((item) => item.id !== sample.id));
+    // Deleting an original also deletes its copies, so reload the list.
+    if (skuId != null) await loadSamples(skuId);
+  }
+
+  async function onUpload(files: FileList | null) {
+    if (!files || files.length === 0 || skuId == null) return;
+    setBusy(true);
+    setError(null);
+    setDatasetNote(null);
+    try {
+      const result = await uploadDataset(skuId, Array.from(files));
+      await loadSamples(skuId);
+      const reasons = Object.entries(result.skipped_reasons)
+        .map(([reason, count]) => `${count} ${reason}`)
+        .join(", ");
+      setDatasetNote(
+        `${result.added} added, ${result.boxed} with boxes, ${result.skipped} skipped${reasons ? ` (${reasons})` : ""}` +
+          (result.several_boxes ? `. ${result.several_boxes} label ${result.several_boxes === 1 ? "file had" : "files had"} several boxes; the matching or largest box was used.` : "."),
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not upload the dataset");
+    } finally {
+      setBusy(false);
+      if (uploadRef.current) uploadRef.current.value = "";
+    }
+  }
+
+  async function onGrow() {
+    if (skuId == null) return;
+    setBusy(true);
+    setError(null);
+    setDatasetNote(null);
+    try {
+      const result = await growDataset(skuId, copies);
+      await loadSamples(skuId);
+      setDatasetNote(`${result.made} copies made from ${result.sources} boxed frames`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not grow the dataset");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function onRemoveCopies() {
+    if (skuId == null) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const result = await removeCopies(skuId);
+      await loadSamples(skuId);
+      setDatasetNote(`${result.removed} copies removed`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not remove the copies");
+    } finally {
+      setBusy(false);
+    }
   }
 
   function onChanged(saved: Sample) {
@@ -108,6 +166,9 @@ export function CapturePage() {
   const sku = skus.find((item) => item.id === skuId) ?? null;
   const cameraError = status?.camera_error || status?.pi_error || null;
   const boxed = samples.filter((sample) => sample.bbox).length;
+  const copyCount = samples.filter((sample) => sample.source_id != null).length;
+  const originals = samples.length - copyCount;
+  const boxedOriginals = samples.filter((sample) => sample.source_id == null && sample.bbox).length;
 
   return (
     <div className="grid grid-cols-1 items-start gap-4 xl:grid-cols-[280px_minmax(0,1fr)_340px]">
@@ -198,9 +259,44 @@ export function CapturePage() {
               <p className="text-[13px] text-secondary">Open a frame to draw the box around the product</p>
             </div>
             <span className="num text-[13px] text-muted">
-              {samples.length} frames · {boxed} boxed
+              {samples.length} frames · {boxed} boxed · {originals} originals · {copyCount} copies
             </span>
           </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <input
+              ref={uploadRef}
+              type="file"
+              multiple
+              accept=".jpg,.jpeg,.png,.zip,image/jpeg,image/png,application/zip"
+              className="hidden"
+              onChange={(event) => void onUpload(event.target.files)}
+            />
+            <Button type="button" tone="quiet" onClick={() => uploadRef.current?.click()} disabled={busy || skuId == null}>
+              <span className="inline-flex items-center gap-2">
+                <Upload size={16} strokeWidth={1.5} />
+                Upload dataset
+              </span>
+            </Button>
+            <label className="inline-flex items-center gap-2 text-[13px] text-secondary">
+              Copies per frame
+              <SelectInput value={String(copies)} onChange={(event) => setCopies(Number(event.target.value))}>
+                {[2, 3, 5].map((n) => (
+                  <option key={n} value={n}>
+                    {n}
+                  </option>
+                ))}
+              </SelectInput>
+            </label>
+            <Button type="button" tone="quiet" onClick={() => void onGrow()} disabled={busy || skuId == null || boxedOriginals === 0}>
+              Grow dataset
+            </Button>
+            {copyCount > 0 ? (
+              <Button type="button" tone="quiet" onClick={() => void onRemoveCopies()} disabled={busy}>
+                Remove copies
+              </Button>
+            ) : null}
+          </div>
+          {datasetNote ? <p className="text-[13px] text-secondary">{datasetNote}</p> : null}
           {samples.length === 0 ? <p className="text-[13px] text-secondary">No frames for this SKU yet. Use Capture frame above.</p> : null}
           <div className="grid grid-cols-2 gap-3 md:grid-cols-3 2xl:grid-cols-4">
             {samples.map((sample) => (
@@ -230,6 +326,7 @@ export function CapturePage() {
                       <span className="h-1.5 w-1.5 rounded-full" style={{ background: sample.bbox ? "#4cc38a" : "#85858b" }} />
                       {sample.bbox ? "Boxed" : "Not boxed"}
                     </span>
+                    {sample.source_id != null ? <span className="text-muted">Copy</span> : null}
                     <span className="num text-muted">{timeOf(sample.created_at)}</span>
                   </div>
                 </button>

@@ -306,3 +306,13 @@ For UI work, run `npm run dev` in `web/frontend`. Vite proxies `/api` to port `8
 **Stacklight busy.** Another consumer still holds the lines. Stop that process or stop this container. Do not edit the host gpio config.
 
 The LAN is treated as trusted. Leave the Pi API token empty only on a network you control, or set a token on Connect and push it. Passwords and tokens are stored in the station database and in `/data/config.json` on the Pi (mode `0600`). They are not in this repository.
+
+## Upload dataset and Grow dataset
+
+On **Capture & train**, with a product selected, **Upload dataset** adds images to that product. You can choose several jpg or png images, or a `.zip`. A zip may be a YOLO dataset (`images/` and `labels/*.txt`, optionally `data.yaml` or `classes.txt`) or just images. Each image becomes a frame. A YOLO label gives the frame its single box; if a label file has several boxes, the box whose class name matches the product SKU or name is used, otherwise the largest box, and the result says how many label files had several boxes. Images without labels come in not boxed, to box in the editor. Files must be jpg, png or zip; an image may be up to 25 MB. PNG and other formats are stored as JPEG, at the same pixel size (captured frames are not resized either), and EXIF rotation is applied. Images already uploaded to the product are skipped by content hash. The result reads, for example, `12 added, 9 with boxes, 2 skipped (2 already uploaded)`.
+
+**Grow dataset** makes augmented copies of the boxed original frames of the product, 2, 3 or 5 copies per frame (default 3). Each copy is randomised with a seed based on the source frame, and may use: horizontal flip, rotation up to 10 degrees, scale from 0.85 to 1.15 and a shift up to 8 percent, brightness and contrast, hue and saturation, slight blur, and noise. The box is transformed with the image: flipped, and for rotation, scale and shift recomputed as the axis-aligned bounds of the rotated box corners and clamped to the image. Boxes stay straight. Copies are tagged **Copy**, linked to their source frame, and never used as sources for further growing. **Remove copies** deletes all copies of the product, and deleting a source frame deletes its copies. The header shows originals and copies.
+
+Training includes uploaded and copied frames like captured ones. The worker turns mosaic off when the dataset has fewer than 60 images; copies count toward that number, because they are separate training images.
+
+The console now uses Pillow (added to `web/backend/requirements.txt`) for image decoding and augmentation.

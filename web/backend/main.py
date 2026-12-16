@@ -24,6 +24,7 @@ from pydantic import BaseModel, Field
 import db
 import mqtt_log
 import waves
+import dataset
 import wms_client
 import wms_match
 import wms_sync
@@ -2153,18 +2154,183 @@ def clear_bbox(sample_id: int) -> dict:
     return _sample_dict(conn.execute("SELECT * FROM samples WHERE id = ?", (sample_id,)).fetchone())
 
 
+def _store_frame(conn, sku_id: int, jpeg: bytes, bbox: list[float] | None, digest: str, origin: str, source_id: int | None = None) -> int:
+    cur = conn.execute(
+        "INSERT INTO samples (sku_id, image_path, bbox, created_at, content_hash, source_id, origin) VALUES (?, 'pending', ?, ?, ?, ?, ?)",
+        (sku_id, json.dumps(bbox) if bbox else None, iso_now(), digest, source_id, origin),
+    )
+    sample_id = cur.lastrowid
+    path = db.DATA_DIR / "samples" / f"{sample_id}.jpg"
+    path.write_bytes(jpeg)
+    conn.execute("UPDATE samples SET image_path = ? WHERE id = ?", (str(path), sample_id))
+    return sample_id
+
+
+@app.post("/api/skus/{sku_id}/dataset/upload")
+async def upload_dataset(sku_id: int, files: list[UploadFile] = File(...)) -> dict:
+    """Add uploaded images (loose or in a zip, optionally a YOLO dataset) as frames of one product."""
+    conn = db.get_conn()
+    sku = conn.execute("SELECT * FROM skus WHERE id = ?", (sku_id,)).fetchone()
+    if sku is None:
+        raise HTTPException(404, "SKU was not found")
+    items: list[tuple[str, bytes]] = []
+    labels: dict[str, str] = {}
+    names: list[str] = []
+    skipped: list[dict] = []
+    for upload in files:
+        data = await upload.read()
+        name = upload.filename or "file"
+        if len(data) > dataset.MAX_FILE_BYTES and not name.lower().endswith(".zip"):
+            skipped.append({"file": name, "reason": "larger than 25 MB"})
+            continue
+        if name.lower().endswith(".zip") or data[:2] == b"PK":
+            try:
+                packed = dataset.read_zip(data)
+            except ValueError as exc:
+                skipped.append({"file": name, "reason": str(exc)})
+                continue
+            items.extend(packed["images"])
+            labels.update(packed["labels"])
+            names = names or packed["names"]
+            if not packed["images"]:
+                skipped.append({"file": name, "reason": "no images in the zip"})
+        elif Path(name).suffix.lower() in dataset.IMAGE_EXT:
+            items.append((name, data))
+        else:
+            skipped.append({"file": name, "reason": "not a jpg, png or zip file"})
+    known = {row["content_hash"] for row in conn.execute("SELECT content_hash FROM samples WHERE sku_id = ? AND content_hash IS NOT NULL", (sku_id,))}
+    added = boxed = several = 0
+    for name, data in items:
+        if len(data) > dataset.MAX_FILE_BYTES:
+            skipped.append({"file": name, "reason": "larger than 25 MB"})
+            continue
+        digest = dataset.content_hash(data)
+        if digest in known:
+            skipped.append({"file": name, "reason": "already uploaded"})
+            continue
+        try:
+            image = dataset.open_image(data)
+        except ValueError:
+            skipped.append({"file": name, "reason": "not a readable image"})
+            continue
+        stem = Path(name).stem
+        bbox = None
+        if stem in labels:
+            found = dataset.parse_label(labels[stem])
+            bbox, fallback = dataset.pick_box(found, names, [sku["sku"], sku["name"]])
+            if fallback:
+                several += 1
+        jpeg = data if data[:3] == b"\xff\xd8\xff" and image.size == Image_size(data) else dataset.to_jpeg(image)
+        _store_frame(conn, sku_id, jpeg, bbox, digest, "upload")
+        known.add(digest)
+        added += 1
+        if bbox:
+            boxed += 1
+    conn.commit()
+    reasons: dict[str, int] = {}
+    for item in skipped:
+        reasons[item["reason"]] = reasons.get(item["reason"], 0) + 1
+    return {
+        "added": added,
+        "boxed": boxed,
+        "unboxed": added - boxed,
+        "skipped": len(skipped),
+        "skipped_reasons": reasons,
+        "skipped_files": skipped[:50],
+        "several_boxes": several,
+        "classes": names,
+    }
+
+
+def Image_size(data: bytes):
+    from PIL import Image
+
+    try:
+        with Image.open(io.BytesIO(data)) as image:
+            return image.size
+    except Exception:  # noqa: BLE001
+        return None
+
+
+class GrowIn(BaseModel):
+    copies: int = Field(default=3, ge=1, le=10)
+
+
+def _dataset_counts(sku_id: int) -> dict:
+    conn = db.get_conn()
+    originals = conn.execute("SELECT COUNT(*) FROM samples WHERE sku_id = ? AND source_id IS NULL", (sku_id,)).fetchone()[0]
+    originals_boxed = conn.execute(
+        "SELECT COUNT(*) FROM samples WHERE sku_id = ? AND source_id IS NULL AND bbox IS NOT NULL", (sku_id,)
+    ).fetchone()[0]
+    copies = conn.execute("SELECT COUNT(*) FROM samples WHERE sku_id = ? AND source_id IS NOT NULL", (sku_id,)).fetchone()[0]
+    return {"originals": originals, "originals_boxed": originals_boxed, "copies": copies}
+
+
+@app.get("/api/skus/{sku_id}/dataset")
+def dataset_counts(sku_id: int) -> dict:
+    return _dataset_counts(sku_id)
+
+
+@app.post("/api/skus/{sku_id}/dataset/grow")
+def grow_dataset(sku_id: int, body: GrowIn | None = None) -> dict:
+    """Make augmented copies of the boxed original frames of one product. Copies are never used as sources."""
+    copies = (body or GrowIn()).copies
+    conn = db.get_conn()
+    if conn.execute("SELECT id FROM skus WHERE id = ?", (sku_id,)).fetchone() is None:
+        raise HTTPException(404, "SKU was not found")
+    sources = conn.execute(
+        "SELECT * FROM samples WHERE sku_id = ? AND source_id IS NULL AND bbox IS NOT NULL ORDER BY id", (sku_id,)
+    ).fetchall()
+    made = 0
+    failed = 0
+    for source in sources:
+        try:
+            image = dataset.open_image(Path(source["image_path"]).read_bytes())
+        except (OSError, ValueError):
+            failed += 1
+            continue
+        box = json.loads(source["bbox"])
+        existing = conn.execute("SELECT COUNT(*) FROM samples WHERE source_id = ?", (source["id"],)).fetchone()[0]
+        for n in range(copies):
+            seed = source["id"] * 1000 + existing + n
+            out, new_box, _used = dataset.augment(image, box, seed)
+            if not (new_box[2] - new_box[0] >= 0.01 and new_box[3] - new_box[1] >= 0.01):
+                continue
+            jpeg = dataset.to_jpeg(out)
+            _store_frame(conn, sku_id, jpeg, new_box, dataset.content_hash(jpeg), "augmented", source["id"])
+            made += 1
+    conn.commit()
+    return {"made": made, "sources": len(sources), "unreadable": failed, "copies_per_frame": copies, **_dataset_counts(sku_id)}
+
+
+@app.delete("/api/skus/{sku_id}/dataset/copies")
+def remove_copies(sku_id: int) -> dict:
+    conn = db.get_conn()
+    rows = conn.execute("SELECT id, image_path FROM samples WHERE sku_id = ? AND source_id IS NOT NULL", (sku_id,)).fetchall()
+    conn.execute("DELETE FROM samples WHERE sku_id = ? AND source_id IS NOT NULL", (sku_id,))
+    conn.commit()
+    for row in rows:
+        path = Path(row["image_path"])
+        if path.exists():
+            path.unlink()
+    return {"removed": len(rows), **_dataset_counts(sku_id)}
+
+
 @app.delete("/api/samples/{sample_id}")
 def delete_sample(sample_id: int) -> dict:
     conn = db.get_conn()
     row = conn.execute("SELECT image_path FROM samples WHERE id = ?", (sample_id,)).fetchone()
     if row is None:
         raise HTTPException(404, "Sample was not found")
+    copies = conn.execute("SELECT id, image_path FROM samples WHERE source_id = ?", (sample_id,)).fetchall()
+    conn.execute("DELETE FROM samples WHERE source_id = ?", (sample_id,))
     conn.execute("DELETE FROM samples WHERE id = ?", (sample_id,))
     conn.commit()
-    path = Path(row["image_path"])
-    if path.exists():
-        path.unlink()
-    return {"ok": True}
+    for item in [row, *copies]:
+        path = Path(item["image_path"])
+        if path.exists():
+            path.unlink()
+    return {"ok": True, "copies_removed": len(copies)}
 
 
 class ActiveModelIn(BaseModel):

@@ -188,6 +188,8 @@ export type Sample = {
   bbox: number[] | null;
   image_url: string;
   created_at: string;
+  source_id?: number | null;
+  origin?: string;
 };
 
 export type TelemetryPoint = {
