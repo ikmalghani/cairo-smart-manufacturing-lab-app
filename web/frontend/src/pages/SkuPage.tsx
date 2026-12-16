@@ -285,6 +285,9 @@ export function SkuPage() {
         <Button type="button" tone="quiet" onClick={() => setSyncNowOpen(true)}>
           Sync now
         </Button>
+        <Button type="button" tone="quiet" onClick={() => loadWmsStatus(true)}>
+          Refresh WMS
+        </Button>
         <Button type="button" onClick={openNew}>
           Add product
         </Button>
