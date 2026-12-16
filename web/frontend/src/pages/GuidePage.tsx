@@ -141,9 +141,22 @@ const SECTIONS: Section[] = [
         title: "Add, edit or delete a product",
         steps: [
           <>Press <B>Add product</B>, fill in <B>SKU</B>, <B>Product name</B>, <B>Barcode</B>, <B>UOM</B>, <B>ASM SKU</B> and <B>ASM description</B>, then press <B>Save</B>.</>,
+          <>When you enter a <B>Barcode</B> in Add product or Edit, the app suggests the <B>ASM SKU</B> if the field is empty. See ASM SKU auto-fill below.</>,
           <>Press <B>Edit</B> on a row to change it.</>,
           <>To delete, press <B>Edit</B>, then <B>Delete</B>, then <B>Confirm delete</B>.</>,
           <>Use the search box to find a product by SKU, name, barcode or ASM code.</>,
+        ],
+      },
+      {
+        title: "ASM SKU auto-fill",
+        steps: [
+          <>The ASM SKU is the numeric WMS code the Waves page sends, such as <Code>140140</Code>. It is not the vision label.</>,
+          <>In Add product or Edit, enter the <B>Barcode</B>. If <B>ASM SKU</B> is empty, the app fills it in when it can.</>,
+          <>If the latest WMS sync in the MQTT log lists that barcode, the ASM SKU is taken from it. The hint under the field says <B>From the latest WMS sync in the MQTT log.</B></>,
+          <>Otherwise, if the barcode is in the WMS item list, the code is worked out from the WMS item id, but only when that rule matches every code the ASM already has. The hint says <B>Worked out from the WMS id</B>.</>,
+          <>If the barcode is not in the WMS yet, the field stays blank and the hint says <B>Filled in after Create in WMS</B>. After Create in WMS succeeds, the ASM SKU fills in if it is still empty.</>,
+          <>If the WMS could not be checked, or the code could not be worked out, the field stays blank and the hint says why.</>,
+          <>A value you type, or one already saved on the product, is never overwritten. Clear the field to let the app suggest a code again.</>,
         ],
       },
       {
@@ -211,10 +224,11 @@ const SECTIONS: Section[] = [
         title: "Steps",
         steps: [
           <>Add the product with its barcode: <B>Add product</B> on SKU database, or <B>Create SKU</B> on Capture & train.</>,
+          <>In <B>Add product</B>, the <B>ASM SKU</B> fills in by itself if the barcode is already in the WMS. If not, it stays blank with the hint <B>Filled in after Create in WMS</B>.</>,
           <>Capture and box frames of it, then train (see Capture & train).</>,
-          <>Press <B>Create in WMS</B> on its SKU database row.</>,
+          <>Press <B>Create in WMS</B> on its SKU database row. The ASM SKU then fills in if it is still empty.</>,
           <>Press <B>Sync now</B> and confirm with <B>Send</B>, or wait for the WMS's own sync (about every 30 minutes).</>,
-          <>Press <B>Match from WMS</B> and apply, so the product gets its ASM SKU code.</>,
+          <>Check the ASM SKU on its row. If it is still empty, press <B>Match from WMS</B> and apply to copy the code from the WMS sync.</>,
           <>Press <B>Push config to Pi</B> on Connect.</>,
           <>Send a wave for the product on Waves.</>,
         ],
