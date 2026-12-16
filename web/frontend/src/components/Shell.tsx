@@ -1,6 +1,7 @@
-import { Boxes, Cable, Cpu, Crosshair, Database, ScrollText, Send, Video } from "lucide-react";
+import { BookOpen, Boxes, Cable, Cpu, Crosshair, Database, ScrollText, Send, Video } from "lucide-react";
 import { useEffect, useState } from "react";
-import { Link, NavLink, Outlet } from "react-router-dom";
+import { Link, NavLink, Outlet, useLocation } from "react-router-dom";
+import { GUIDE_SECTIONS, GuideLink } from "../pages/GuidePage";
 import { getStatus } from "../api";
 import type { Status } from "../types";
 
@@ -13,6 +14,7 @@ const NAV = [
   { to: "/inference", label: "Inference", icon: Cpu, end: false },
   { to: "/connect", label: "Connect", icon: Cable, end: false },
   { to: "/mqtt", label: "MQTT log", icon: ScrollText, end: false },
+  { to: "/guide", label: "Guide", icon: BookOpen, end: false },
 ];
 
 function clock(date: Date) {
@@ -23,6 +25,8 @@ export function Shell() {
   const [status, setStatus] = useState<Status | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [now, setNow] = useState(() => new Date());
+  const location = useLocation();
+  const guideSection = GUIDE_SECTIONS[location.pathname];
 
   useEffect(() => {
     let stop = false;
@@ -107,7 +111,8 @@ export function Shell() {
                   : "Push state unknown"}
             </span>
           </Link>
-          <span className="num text-muted md:ml-0 ml-auto">{clock(now)}</span>
+          {guideSection ? <GuideLink section={guideSection} className="ml-auto md:ml-0" /> : null}
+          <span className={"num text-muted " + (guideSection ? "" : "md:ml-0 ml-auto")}>{clock(now)}</span>
         </header>
         {error ? (
           <div role="alert" className="border-b border-[rgba(237,237,237,0.08)] px-6 py-2 text-[13px] text-secondary">

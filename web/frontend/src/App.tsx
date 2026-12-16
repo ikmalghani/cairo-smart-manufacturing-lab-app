@@ -1,3 +1,4 @@
+import { GuidePage } from "./pages/GuidePage";
 import { Navigate, Route, Routes } from "react-router-dom";
 import { Shell } from "./components/Shell";
 import { CapturePage } from "./pages/CapturePage";
@@ -21,6 +22,7 @@ export default function App() {
         <Route path="/inference" element={<InferencePage />} />
         <Route path="/connect" element={<ConnectPage />} />
         <Route path="/mqtt" element={<MqttLogPage />} />
+        <Route path="/guide" element={<GuidePage />} />
         <Route path="*" element={<Navigate to="/" replace />} />
       </Route>
     </Routes>
