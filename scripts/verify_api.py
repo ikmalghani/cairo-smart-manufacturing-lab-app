@@ -2144,6 +2144,16 @@ def verify_train_polling(client, web) -> None:
         sample_id = cur.lastrowid
         boxed = client.put(f"/api/samples/{sample_id}", json={"bbox": [0.1, 0.1, 0.5, 0.5]})
         check("box saved on an unmarked frame", boxed.status_code == 200 and boxed.json()["bbox"] == [0.1, 0.1, 0.5, 0.5], boxed.text)
+        adjusted = client.put(f"/api/samples/{sample_id}", json={"bbox": [0.2, 0.15, 0.6, 0.55]})
+        again = client.put(f"/api/samples/{sample_id}", json={"bbox": [0.25, 0.15, 0.6, 0.5]})
+        listed = next((m for m in client.get(f"/api/skus/{sku_row['id']}/samples").json().get("samples", []) if m["id"] == sample_id), None) if client.get(f"/api/skus/{sku_row['id']}/samples").status_code == 200 else None
+        check(
+            "auto-save can replace a box repeatedly (adjust, move)",
+            adjusted.status_code == 200 and again.status_code == 200 and again.json()["bbox"] == [0.25, 0.15, 0.6, 0.5] and (listed is None or listed["bbox"] == [0.25, 0.15, 0.6, 0.5]),
+            again.text,
+        )
+        outside = client.put(f"/api/samples/{sample_id}", json={"bbox": [0.6, 0.15, 0.2, 0.5]})
+        check("box with flipped corners refused", outside.status_code == 400, outside.text)
         cleared = client.delete(f"/api/samples/{sample_id}/bbox")
         check("box cleared", cleared.status_code == 200 and cleared.json()["bbox"] is None, cleared.text)
         check("clear box on a missing frame", client.delete("/api/samples/999999/bbox").status_code == 404)

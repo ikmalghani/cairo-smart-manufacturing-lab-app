@@ -46,27 +46,97 @@ export function AnnotationEditor({ samples, sampleId, skuLabel, onSelect, onChan
   const [hover, setHover] = useState<Point | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [saveState, setSaveState] = useState<"idle" | "saving" | "saved" | "failed">("idle");
+  // The box as last stored on the server for the open frame, and edits waiting to be saved, per frame.
+  const stored = useRef<Map<number, Box | null>>(new Map());
+  const pending = useRef<Map<number, { box: Box | null; tries: number }>>(new Map());
+  const timers = useRef<Map<number, number>>(new Map());
+  const running = useRef<Map<number, Promise<void>>>(new Map());
+  const currentId = useRef(sampleId);
+  currentId.current = sampleId;
+  const onChangeRef = useRef(onChange);
+  onChangeRef.current = onChange;
   const stageRef = useRef<HTMLDivElement>(null);
   const drag = useRef<Drag | null>(null);
 
-  const saved = sample?.bbox ?? null;
-  const dirty = !sameBox(box, saved);
 
+  const send = useCallback(async (id: number) => {
+    const timer = timers.current.get(id);
+    if (timer !== undefined) {
+      window.clearTimeout(timer);
+      timers.current.delete(id);
+    }
+    const earlier = running.current.get(id);
+    if (earlier) await earlier;
+    const job = pending.current.get(id);
+    if (!job) return;
+    pending.current.delete(id);
+    const task = (async () => {
+      if (currentId.current === id) setSaveState("saving");
+      try {
+        const result = job.box ? await saveBBox(id, job.box) : await clearBBox(id);
+        stored.current.set(id, job.box);
+        onChangeRef.current(result);
+        if (currentId.current === id && !pending.current.has(id)) setSaveState("saved");
+      } catch {
+        // Keep the newest edit: if another edit arrived meanwhile, it wins.
+        if (!pending.current.has(id)) pending.current.set(id, { box: job.box, tries: job.tries + 1 });
+        if (currentId.current === id) setSaveState("failed");
+        const retry = window.setTimeout(() => void send(id), Math.min(10000, 1500 * (job.tries + 1)));
+        timers.current.set(id, retry);
+      }
+    })();
+    running.current.set(id, task);
+    await task;
+    running.current.delete(id);
+  }, []);
+
+  const schedule = useCallback(
+    (id: number, next: Box | null, delay = 400) => {
+      pending.current.set(id, { box: next, tries: 0 });
+      const timer = timers.current.get(id);
+      if (timer !== undefined) window.clearTimeout(timer);
+      setSaveState("saving");
+      timers.current.set(id, window.setTimeout(() => void send(id), delay));
+    },
+    [send],
+  );
+
+  const flushAll = useCallback(async () => {
+    for (const id of Array.from(pending.current.keys())) await send(id);
+    for (const task of Array.from(running.current.values())) await task;
+  }, [send]);
+
+  // Load the stored box when another frame opens. Later server updates for the same frame do not reset local edits.
   useEffect(() => {
-    setBox(sample?.bbox ? (sample.bbox.slice(0, 4) as Box) : null);
+    const initial = sample?.bbox ? (sample.bbox.slice(0, 4) as Box) : null;
+    if (!stored.current.has(sampleId)) stored.current.set(sampleId, initial);
+    const waiting = pending.current.get(sampleId);
+    setBox(waiting ? waiting.box : stored.current.get(sampleId) ?? initial);
     setCorner(null);
     setHover(null);
     setError(null);
-    // reset only when another frame opens, or the saved box changes
+    setSaveState(waiting ? "saving" : "idle");
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sampleId, sample?.bbox?.join(",")]);
+  }, [sampleId]);
+
+  // Save pending edits if the page is closed or reloaded.
+  useEffect(() => {
+    const onHide = () => {
+      void flushAll();
+    };
+    window.addEventListener("pagehide", onHide);
+    return () => {
+      window.removeEventListener("pagehide", onHide);
+      void flushAll();
+    };
+  }, [flushAll]);
 
   const leave = useCallback(
     (action: () => void) => {
-      if (dirty && !window.confirm("Discard the box you have not saved?")) return;
-      action();
+      void flushAll().finally(action);
     },
-    [dirty],
+    [flushAll],
   );
 
   const go = useCallback(
@@ -142,43 +212,45 @@ export function AnnotationEditor({ samples, sampleId, skuLabel, onSelect, onChan
         if (bigEnough(next)) setBox(next);
       }
     }
-    setBox((value) => (value && !bigEnough(value) ? (sample?.bbox ? (sample.bbox.slice(0, 4) as Box) : null) : value));
-  }
-
-  async function onSave() {
-    if (!sample || !box || !bigEnough(box)) return;
-    setBusy(true);
-    setError(null);
-    try {
-      onChange(await saveBBox(sample.id, box));
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Could not save the box");
-    } finally {
-      setBusy(false);
+    if (current.kind !== "draw" || current.moved || corner) {
+      window.setTimeout(() => commitEdit(), 0);
     }
   }
 
-  async function onDeleteBox() {
+  function commitEdit() {
+    setBox((value) => {
+      const id = currentId.current;
+      let next = value;
+      if (next && !bigEnough(next)) next = stored.current.get(id) ?? null;
+      const before = pending.current.has(id) ? pending.current.get(id)!.box : stored.current.get(id) ?? null;
+      if (!sameBox(next, before) && (next || before)) schedule(id, next);
+      return next;
+    });
+  }
+
+  function onDeleteBox() {
     if (!sample) return;
     setError(null);
     setCorner(null);
-    if (!sample.bbox) {
-      setBox(null);
+    setHover(null);
+    setBox(null);
+    const id = sample.id;
+    const timer = timers.current.get(id);
+    if (timer !== undefined) window.clearTimeout(timer);
+    pending.current.delete(id);
+    if ((stored.current.get(id) ?? null) === null && !running.current.has(id)) {
+      setSaveState("idle");
       return;
     }
-    setBusy(true);
-    try {
-      onChange(await clearBBox(sample.id));
-      setBox(null);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Could not delete the box");
-    } finally {
-      setBusy(false);
-    }
+    schedule(id, null, 0);
   }
 
   async function onDeleteThisFrame() {
     if (!sample) return;
+    const id = sample.id;
+    const timer = timers.current.get(id);
+    if (timer !== undefined) window.clearTimeout(timer);
+    pending.current.delete(id);
     setBusy(true);
     try {
       await onDeleteFrame(sample);
@@ -265,32 +337,47 @@ export function AnnotationEditor({ samples, sampleId, skuLabel, onSelect, onChan
               ? handles.map((handle, handleIndex) => (
                   <div
                     key={handleIndex}
-                    className="absolute h-3 w-3 -translate-x-1/2 -translate-y-1/2 rounded-[2px] border border-signal bg-page"
+                    className="absolute flex h-6 w-6 -translate-x-1/2 -translate-y-1/2 items-center justify-center"
                     style={{ left: `${handle.x * 100}%`, top: `${handle.y * 100}%`, cursor: handleIndex % 2 === 0 ? "nwse-resize" : "nesw-resize" }}
                     onPointerDown={(event) => {
                       if (!box) return;
+                      event.stopPropagation();
                       begin(event, { kind: "resize", corner: handleIndex, box0: box });
                     }}
-                  />
+                  >
+                    <span className="pointer-events-none block h-3 w-3 rounded-[2px] border border-signal bg-page" />
+                  </div>
                 ))
               : null}
           </div>
         </div>
         <p className="text-[13px] text-secondary">
-          Drag to draw the box, or click two opposite corners. Drag the box to move it and its corners to resize it.
+          Boxes save automatically. Drag to draw the box, or click two opposite corners. Click a box to select it, drag it to move it, and drag a corner handle to resize it.
         </p>
         {error ? <Notice tone="err">{error}</Notice> : null}
         <div className="flex flex-wrap items-center gap-2">
-          <Button type="button" onClick={onSave} disabled={busy || !box || !dirty || !bigEnough(box)}>
-            Save box
-          </Button>
           <Button type="button" tone="quiet" onClick={onDeleteBox} disabled={busy || (!box && !sample.bbox)}>
             Delete box
           </Button>
           <Button type="button" tone="quiet" onClick={onDeleteThisFrame} disabled={busy}>
             Delete frame
           </Button>
-          <span className="num ml-auto text-[12px] text-muted">{dirty ? (box ? "Not saved" : "Box removed, not saved") : sample.bbox ? "Saved" : "No box yet"}</span>
+          <span className="ml-auto inline-flex items-center gap-2 text-[12px] text-muted" aria-live="polite">
+            {saveState === "saving"
+              ? "Saving…"
+              : saveState === "failed"
+                ? "Couldn't save, retrying"
+                : saveState === "saved"
+                  ? "Saved"
+                  : sample.bbox
+                    ? "Saved"
+                    : "No box yet"}
+            {saveState === "failed" ? (
+              <button type="button" className="press underline hover:text-ink" onClick={() => void send(sample.id)}>
+                Retry
+              </button>
+            ) : null}
+          </span>
         </div>
       </div>
     </div>
