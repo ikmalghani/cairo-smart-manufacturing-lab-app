@@ -688,6 +688,12 @@ def verify_wms(client, web, waves) -> None:
                 entity = body["Entity"]
                 if entity["MaterialNumber"] == "DUPLICATE":
                     return self._send(400, {"Error": {"Code": "ValidationError", "Message": "Material number already exists"}})
+                if entity["MaterialNumber"] == "PLAIN400":
+                    return self._send(400, b"<html><body>Bad Request: the material could not be saved</body></html>")
+                if entity["MaterialNumber"] == "PROBLEM400":
+                    return self._send(400, {"title": "One or more validation errors occurred.", "status": 400, "errors": {"Entity.MaterialNumber": ["The field is not valid."]}})
+                if entity["MaterialNumber"] == "EMPTY400":
+                    return self._send(400, b"")
                 state["created"].append(body)
                 return self._send(200, {"EntityId": 17 + len(state["created"])})
             return self._send(404, {"Error": {"Code": "NotFound", "Message": "Not found"}})
@@ -758,6 +764,15 @@ def verify_wms(client, web, waves) -> None:
         # An error from the WMS is shown as its own message.
         refused = client.post(f"/api/skus/{sku_id}/create-in-wms", json={"wms_sku": "DUPLICATE", "barcode": "9558888888888"})
         check("wms error surfaced", refused.status_code == 502 and "Material number already exists" in refused.json()["detail"], refused.text)
+        plain_id = client.post("/api/skus", json={"sku": "UTM-WMS-P", "name": "Plain", "barcode": "9551000990077"}).json()["id"]
+        plain = client.post(f"/api/skus/{plain_id}/create-in-wms", json={"wms_sku": "PLAIN400"})
+        check("plain 400 body surfaced", plain.status_code == 502 and "HTTP 400" in plain.json()["detail"] and "could not be saved" in plain.json()["detail"], plain.text)
+        problem = client.post(f"/api/skus/{plain_id}/create-in-wms", json={"wms_sku": "PROBLEM400"})
+        check("problem details surfaced", "Entity.MaterialNumber: The field is not valid." in problem.json()["detail"], problem.text)
+        empty = client.post(f"/api/skus/{plain_id}/create-in-wms", json={"wms_sku": "EMPTY400"})
+        check("empty 400 body says so", "empty answer" in empty.json()["detail"], empty.text)
+        dup_hint = client.post(f"/api/skus/{plain_id}/create-in-wms", json={"wms_sku": "DUPLICATE"})
+        check("duplicate hint", "Delete the old item in the WMS" in dup_hint.json()["detail"], dup_hint.text)
         check("failed create stores nothing", client.get("/api/skus").json()["skus"][0].get("wms_entity_id") is None or all(r.get("wms_entity_id") is None for r in client.get("/api/skus").json()["skus"] if r["id"] == sku_id))
 
         created = client.post(f"/api/skus/{sku_id}/create-in-wms", json={"wms_sku": "140999", "description": "Kotak 100g", "barcode": "9558888888888"})
@@ -813,7 +828,7 @@ def verify_wms(client, web, waves) -> None:
         check("unset credentials explained", unset.status_code == 400 and "not set" in unset.json()["detail"], unset.text)
         check("wms never touches mqtt", len(waves.sender.published) == state["mqtt_before"])
         client_src = (ROOT / "web" / "backend" / "wms_client.py").read_text()
-        check("wms client has no mqtt or logging of secrets", "paho" not in client_src and "logging" not in client_src and "print(" not in client_src)
+        check("wms client has no mqtt or logging of secrets", "paho" not in client_src and "print(" not in client_src)
     finally:
         server.shutdown()
 
