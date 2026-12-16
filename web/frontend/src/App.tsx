@@ -14,7 +14,8 @@ export default function App() {
   return (
     <Routes>
       <Route element={<Shell />}>
-        <Route path="/" element={<StationPage />} />
+        <Route path="/" element={<Navigate to="/connect" replace />} />
+        <Route path="/station" element={<StationPage />} />
         <Route path="/capture" element={<CapturePage />} />
         <Route path="/skus" element={<SkuPage />} />
         <Route path="/waves" element={<WavesPage />} />
@@ -23,7 +24,7 @@ export default function App() {
         <Route path="/connect" element={<ConnectPage />} />
         <Route path="/mqtt" element={<MqttLogPage />} />
         <Route path="/guide" element={<GuidePage />} />
-        <Route path="*" element={<Navigate to="/" replace />} />
+        <Route path="*" element={<Navigate to="/connect" replace />} />
       </Route>
     </Routes>
   );

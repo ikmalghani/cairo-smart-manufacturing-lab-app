@@ -4,7 +4,8 @@ import { Link, useLocation } from "react-router-dom";
 
 /** Section ids on the Guide page, keyed by the console route they describe. */
 export const GUIDE_SECTIONS: Record<string, string> = {
-  "/": "station",
+  "/": "connect",
+  "/station": "station",
   "/capture": "capture",
   "/skus": "skus",
   "/waves": "waves",
@@ -48,9 +49,49 @@ function Code({ children }: { children: ReactNode }) {
 
 const SECTIONS: Section[] = [
   {
+    id: "connect",
+    title: "Connect",
+    route: "/connect",
+    purpose: "Connection settings for the Pi agent, the WMS / MQTT broker and the WMS web login, and pushing the config to the Pi.",
+    tasks: [
+      {
+        title: "Connect to the Pi",
+        steps: [
+          <>Under Raspberry Pi agent, enter <B>Host</B> and <B>Port</B>. <B>API token</B> is optional.</>,
+          <>Press <B>Test Pi connection</B>. The result lists the camera, format, stacklight, DHT11 and mode.</>,
+        ],
+      },
+      {
+        title: "Set up the broker",
+        steps: [
+          <>Under WMS / MQTT server, enter <B>Broker host</B>, <B>Port</B>, <B>Username</B> and <B>Password</B>.</>,
+          <><B>Identify delay</B> is how many seconds the responder waits before grabbing a frame.</>,
+          <>Press <B>Test broker connection</B>.</>,
+        ],
+      },
+      {
+        title: "Save and push",
+        steps: [
+          <>Press <B>Save connection</B> to keep the settings on the station.</>,
+          <>Press <B>Push config to Pi</B>. It sends the broker settings, topics, identify delay, worker settings, selected model and SKU list to the Pi.</>,
+          <>The Push state at the top reads <B>Up to date</B> or <B>Not pushed</B>, with the parts that differ.</>,
+        ],
+      },
+      {
+        title: "Set up the WMS web login",
+        steps: [
+          <>Under WMS web login, enter <B>WMS address</B>, <B>Username</B> and <B>Password</B>, then press <B>Save connection</B>.</>,
+          <>Press <B>Test WMS login</B>.</>,
+          <>Create in WMS, Push to ASM and the WMS column on SKU database use this login.</>,
+          <><B>Push to ASM</B> here opens the same dialog as on SKU database.</>,
+        ],
+      },
+    ],
+  },
+  {
     id: "station",
     title: "Station",
-    route: "/",
+    route: "/station",
     purpose: "The live view of the station: the camera with detection boxes, the stacklight and the DHT11 temperature and humidity.",
     tasks: [
       {
@@ -316,46 +357,6 @@ const SECTIONS: Section[] = [
         steps: [
           <>Press <B>Test connection and benchmark</B>.</>,
           <>The Benchmark panel shows the round trip in ms, the status, device, loaded model and path.</>,
-        ],
-      },
-    ],
-  },
-  {
-    id: "connect",
-    title: "Connect",
-    route: "/connect",
-    purpose: "Connection settings for the Pi agent, the WMS / MQTT broker and the WMS web login, and pushing the config to the Pi.",
-    tasks: [
-      {
-        title: "Connect to the Pi",
-        steps: [
-          <>Under Raspberry Pi agent, enter <B>Host</B> and <B>Port</B>. <B>API token</B> is optional.</>,
-          <>Press <B>Test Pi connection</B>. The result lists the camera, format, stacklight, DHT11 and mode.</>,
-        ],
-      },
-      {
-        title: "Set up the broker",
-        steps: [
-          <>Under WMS / MQTT server, enter <B>Broker host</B>, <B>Port</B>, <B>Username</B> and <B>Password</B>.</>,
-          <><B>Identify delay</B> is how many seconds the responder waits before grabbing a frame.</>,
-          <>Press <B>Test broker connection</B>.</>,
-        ],
-      },
-      {
-        title: "Save and push",
-        steps: [
-          <>Press <B>Save connection</B> to keep the settings on the station.</>,
-          <>Press <B>Push config to Pi</B>. It sends the broker settings, topics, identify delay, worker settings, selected model and SKU list to the Pi.</>,
-          <>The Push state at the top reads <B>Up to date</B> or <B>Not pushed</B>, with the parts that differ.</>,
-        ],
-      },
-      {
-        title: "Set up the WMS web login",
-        steps: [
-          <>Under WMS web login, enter <B>WMS address</B>, <B>Username</B> and <B>Password</B>, then press <B>Save connection</B>.</>,
-          <>Press <B>Test WMS login</B>.</>,
-          <>Create in WMS, Push to ASM and the WMS column on SKU database use this login.</>,
-          <><B>Push to ASM</B> here opens the same dialog as on SKU database.</>,
         ],
       },
     ],
