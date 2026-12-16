@@ -330,7 +330,6 @@ export function SkuPage() {
           />
         </label>
         <Button type="button" tone="quiet" className="inline-flex items-center gap-2" onClick={onMatchPreview}>
-          <Link2 size={16} strokeWidth={1.5} />
           Pull from WMS
         </Button>
         <Button type="button" tone="quiet" onClick={() => setSyncNowOpen(true)}>
