@@ -1307,13 +1307,99 @@ def sku_wms_status(refresh: bool = False) -> dict:
             item.update({"state": "not_checked", "in_wms": False})
         rows.append(item)
     conn.commit()
+    comparison = _three_way(rows, fetched, codes, master_logged)
     return {
         "checked": fetched["checked"],
         "reason": fetched["reason"],
         "source": fetched["source"],
         "master_logged": master_logged,
         "rows": rows,
+        **comparison,
     }
+
+
+def _three_way(rows: list[dict], fetched: dict, codes: dict, master_logged: bool) -> dict:
+    """Compare the app rows with the live WMS list and the latest ASM master (matched by barcode)."""
+    app_rows = {row["id"]: row for row in _sku_rows(None)}
+    wms_checked = bool(fetched["checked"])
+    wms_by: dict = {}
+    if wms_checked:
+        entries = [dict(e) for e in fetched.get("entries") or []]
+        latest, old = wms_sync._latest_master_full()
+        wms_sync.assign_codes(entries, latest, old)
+        for entry in entries:
+            wms_by.setdefault(entry["barcode"], entry)
+    app_barcodes = {(row["barcode"] or "").strip() for row in app_rows.values()}
+    summary = {"in_sync": 0, "differences": 0, "only_in_app": 0, "only_in_wms_or_asm": 0}
+    for item in rows:
+        row = app_rows.get(item["id"], {})
+        barcode = item["barcode"]
+        notes: list[str] = []
+        fixes: list[str] = []
+        app_code = (row.get("asm_sku") or "").strip()
+        app_desc = (row.get("asm_description") or "").strip()
+        master_code = codes.get(barcode) or ""
+        wms_entry = wms_by.get(barcode)
+        item["wms_name"] = (wms_entry or {}).get("name", "") if wms_entry else ""
+        item["wms_code"] = (wms_entry or {}).get("sku", "") if wms_entry else ""
+        item["master_code"] = master_code
+        item["shared_with"] = [
+            other["sku"] for other in app_rows.values() if other["id"] != item["id"] and barcode and (other["barcode"] or "").strip() == barcode
+        ]
+        if not barcode:
+            item.update({"notes": [], "fixes": [], "group": "no_barcode"})
+            continue
+        in_asm = bool(item["in_asm_list"])
+        in_wms = bool(item["in_wms"])
+        if wms_checked and not in_wms and not in_asm:
+            item.update({"notes": ["Only in the app"], "fixes": ["create"], "group": "only_in_app"})
+            summary["only_in_app"] += 1
+            continue
+        if not wms_checked and not in_asm and item["state"] != "in_wms":
+            item.update({"notes": ["Only in the app (WMS not checked)"], "fixes": [], "group": "only_in_app"})
+            summary["only_in_app"] += 1
+            continue
+        if wms_checked and in_wms and wms_entry is not None:
+            wms_code = wms_entry.get("sku") or ""
+            if wms_code and app_code != wms_code:
+                notes.append(f"ASM code differs: app {app_code or 'empty'}, WMS {wms_code}")
+                fixes.append("pull")
+            wms_desc = (wms_entry.get("name") or "").strip()
+            if wms_desc and app_desc and app_desc != wms_desc:
+                notes.append(f"Description differs: app {app_desc}, WMS {wms_desc}")
+                if "pull" not in fixes:
+                    fixes.append("pull")
+            if not in_asm:
+                notes.append("In the WMS but not yet in the ASM list")
+                fixes.append("push")
+        elif not wms_checked and item["state"] == "in_wms" and not in_asm:
+            notes.append("Created in the WMS but not yet in the ASM list")
+            fixes.append("push")
+        if in_asm and master_code and app_code != master_code:
+            text = f"ASM code differs: app {app_code or 'empty'}, ASM {master_code}"
+            if text not in notes and not any(n.startswith("ASM code differs") for n in notes):
+                notes.append(text)
+            if "pull" not in fixes:
+                fixes.append("pull")
+        if wms_checked and not in_wms and in_asm:
+            notes.append("In the ASM list but not in the WMS")
+        if not in_asm and not wms_checked and item["state"] != "in_wms":
+            pass
+        group = "differences" if notes else "in_sync"
+        summary[group] += 1
+        item.update({"notes": notes, "fixes": fixes, "group": group})
+    only_wms = []
+    if wms_checked:
+        for barcode, entry in wms_by.items():
+            if barcode not in app_barcodes:
+                only_wms.append({"barcode": barcode, "name": entry.get("name", ""), "wms_entity_id": entry.get("material_id"), "code": entry.get("sku", ""), "in_asm_list": barcode in codes})
+    only_asm = [
+        {"barcode": barcode, "code": code}
+        for barcode, code in codes.items()
+        if barcode not in app_barcodes and barcode not in wms_by
+    ]
+    summary["only_in_wms_or_asm"] = len(only_wms) + len(only_asm)
+    return {"summary": summary, "only_in_wms": only_wms, "only_in_asm": only_asm, "wms_checked": wms_checked}
 
 
 def _live_wms_entries() -> list | None:
@@ -1489,7 +1575,7 @@ def preview_sync_now() -> dict:
 
 @app.post("/api/wms/sync-now")
 def sync_now(body: SyncNowIn | None = None) -> dict:
-    """Publish one full master sync on WMS/asm/master/barcode. Only called after the user confirms the Sync now dialog."""
+    """Publish one full master sync on WMS/asm/master/barcode. Only called after the user confirms the Push to ASM dialog."""
     try:
         return wms_sync.send(bool(body and body.confirm_removals), bool(body and body.confirm_code_changes))
     except wms_sync.SyncError as exc:
@@ -1576,6 +1662,43 @@ def update_sku(sku_id: int, body: SkuIn) -> dict:
         (sku_id,),
     ).fetchone()
     return dict(row)
+
+
+class DeleteWmsIn(BaseModel):
+    entity_id: int
+
+
+def _delete_app_row(sku_id: int) -> None:
+    conn = db.get_conn()
+    rows = conn.execute("SELECT image_path FROM samples WHERE sku_id = ?", (sku_id,)).fetchall()
+    cur = conn.execute("DELETE FROM skus WHERE id = ?", (sku_id,))
+    conn.commit()
+    if cur.rowcount == 0:
+        raise HTTPException(404, "SKU was not found")
+    for row in rows:
+        path = Path(row["image_path"])
+        if path.exists():
+            path.unlink()
+
+
+@app.post("/api/skus/{sku_id}/delete-wms")
+def delete_sku_in_wms(sku_id: int, body: DeleteWmsIn) -> dict:
+    """Delete the WMS item, and only if the WMS accepts it, delete the app row. Never publishes MQTT."""
+    conn = db.get_conn()
+    row = conn.execute("SELECT barcode, wms_entity_id FROM skus WHERE id = ?", (sku_id,)).fetchone()
+    if row is None:
+        raise HTTPException(404, "SKU was not found")
+    if not row["wms_entity_id"] or int(row["wms_entity_id"]) != body.entity_id:
+        raise HTTPException(409, "This product is not linked to that WMS item. Refresh and try again.")
+    try:
+        answer = wms_client.session_for(db.get_settings()).call(wms_client.DELETE_PATH, {"EntityId": body.entity_id})
+    except wms_client.WmsError as exc:
+        raise _wms_fail(exc) from exc
+    with _wms_status_lock:
+        _wms_status_cache.update({"at": 0.0, "key": None, "result": None})
+    _delete_app_row(sku_id)
+    already = bool(isinstance(answer, dict) and answer.get("WasAlreadyDeleted"))
+    return {"ok": True, "entity_id": body.entity_id, "was_already_deleted": already}
 
 
 @app.delete("/api/skus/{sku_id}")

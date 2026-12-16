@@ -68,6 +68,8 @@ export const createSku = (body: { sku: string; name: string; barcode: string; uo
   request<Sku>("/api/skus", { method: "POST", body: JSON.stringify(body) });
 export const updateSku = (id: number, body: { sku: string; name: string; barcode: string; uom: string; asm_sku: string; asm_description: string }) =>
   request<Sku>(`/api/skus/${id}`, { method: "PUT", body: JSON.stringify(body) });
+export const deleteSkuInWms = (id: number, entityId: number) =>
+  request<{ ok: boolean; was_already_deleted: boolean }>(`/api/skus/${id}/delete-wms`, { method: "POST", body: JSON.stringify({ entity_id: entityId }) });
 export const deleteSku = (id: number) => request<{ ok: boolean }>(`/api/skus/${id}`, { method: "DELETE" });
 export const exportSkus = () => request<{ skus: Sku[] }>("/api/skus/export");
 export const importSkus = (file: File) => {
@@ -178,8 +180,24 @@ export type WmsStatusRow = {
   wms_entity_id: number | null;
   in_asm_list: boolean;
   asm_code: string;
+  wms_name?: string;
+  wms_code?: string;
+  master_code?: string;
+  shared_with?: string[];
+  notes?: string[];
+  fixes?: ("pull" | "push" | "create")[];
+  group?: "in_sync" | "differences" | "only_in_app" | "no_barcode";
 };
-export type WmsStatus = { checked: boolean; reason: string | null; master_logged: boolean; rows: WmsStatusRow[] };
+export type OutsideItem = { barcode: string; name?: string; code: string; wms_entity_id?: number | null; in_asm_list?: boolean };
+export type WmsStatus = {
+  checked: boolean;
+  reason: string | null;
+  master_logged: boolean;
+  rows: WmsStatusRow[];
+  summary?: { in_sync: number; differences: number; only_in_app: number; only_in_wms_or_asm: number };
+  only_in_wms?: OutsideItem[];
+  only_in_asm?: OutsideItem[];
+};
 export const getWmsStatus = (refresh = false) => request<WmsStatus>("/api/skus/wms-status" + (refresh ? "?refresh=true" : ""));
 
 export type AsmCodeSuggestion = { barcode: string; asm_sku: string; source: "master" | "wms" | "not_in_wms" | "unknown" | "no_barcode"; hint: string; rule_confirmed: boolean };

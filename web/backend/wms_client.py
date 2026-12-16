@@ -15,6 +15,9 @@ log = logging.getLogger("uvicorn.error")
 import httpx
 
 CREATE_PATH = "/Services/Material/MasterRecord/Create"
+# Confirmed from a capture of the WMS: POST /Services/Material/MasterRecord/Delete with {"EntityId": id} answers
+# HTTP 200 with {"WasAlreadyDeleted": false}. The same login, cookies and CSRF flow as Create are used.
+DELETE_PATH = "/Services/Material/MasterRecord/Delete"
 LOGIN_PATH = "/Account/Login"
 UOM_IDS = {"EA": 1}
 AUTH_COOKIE_PART = "AspNetAuth"
@@ -320,6 +323,8 @@ class WmsSession:
             if _is_duplicate(said):
                 text += ". An item with this material number, SKU code or barcode probably already exists in the WMS. Delete the old item in the WMS, or use a different code or barcode."
             raise WmsError(502, text)
+        if not response.content.strip() and path == DELETE_PATH:
+            return {}
         try:
             data = response.json()
         except ValueError as exc:

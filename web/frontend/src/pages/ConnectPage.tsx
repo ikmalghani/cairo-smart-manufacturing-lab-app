@@ -304,7 +304,7 @@ export function ConnectPage() {
                 Test WMS login
               </Button>
               <Button type="button" tone="quiet" onClick={() => setSyncNowOpen(true)}>
-                Sync now
+                Push to ASM
               </Button>
             </div>
             {wmsResult ? <Notice tone={wmsResult.ok ? "ok" : "err"}>{wmsResult.detail}</Notice> : null}

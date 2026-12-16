@@ -67,7 +67,7 @@ export function SyncNowDialog({ onClose }: { onClose: () => void }) {
 
   return (
     <Dialog
-      title="Sync now"
+      title="Push to ASM"
       onClose={onClose}
       actions={
         result ? (
@@ -97,6 +97,9 @@ export function SyncNowDialog({ onClose }: { onClose: () => void }) {
       ) : plan ? (
         <>
           <p className="text-ink">{plan.warning}</p>
+          <p className="text-[13px] text-secondary">
+            Push to ASM sends the WMS's own item list to the ASM, read live from the WMS. It does not send the app's product list.
+          </p>
           <dl className="grid grid-cols-2 gap-x-4 gap-y-1 text-[13px]">
             <dt className="text-secondary">Barcodes in the WMS now</dt>
             <dd className="num">{plan.counts.wms}</dd>

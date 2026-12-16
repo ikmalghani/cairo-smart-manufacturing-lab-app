@@ -5,7 +5,6 @@ import {
   ApiError,
   applyWmsMatch,
   createSku,
-  deleteSku,
   exportSkus,
   importSkus,
   getAsmCode,
@@ -15,6 +14,7 @@ import {
   updateSku,
 } from "../api";
 import { CreateInWmsDialog, WmsBadges } from "../components/CreateInWmsDialog";
+import { DeleteDialog } from "../components/DeleteDialog";
 import { SyncNowDialog } from "../components/SyncNowDialog";
 import type { OutletContext } from "../components/Shell";
 import { Button, Field, Notice, SelectInput, TextInput } from "../components/ui";
@@ -53,15 +53,54 @@ function WmsCell({
   status,
   loaded,
   onCreate,
+  onPull,
+  onPush,
 }: {
   row: Sku;
   status: WmsStatusRow | undefined;
   loaded: boolean;
   onCreate: () => void;
+  onPull?: () => void;
+  onPush?: () => void;
 }) {
   const quiet = "text-[13px] text-muted";
   if (!row.barcode) return <span className={quiet}>No barcode</span>;
   if (!loaded) return <span className={quiet}>Checking WMS</span>;
+  if (status && status.group && status.group !== "no_barcode" && (status.state === "in_wms" || status.state === "missing" || status.state === "not_checked")) {
+    const parts: string[] = [];
+    if (status.state === "in_wms") parts.push(status.wms_entity_id ? "In WMS (#" + status.wms_entity_id + ")" : "In WMS");
+    else if (status.state === "missing") parts.push("Not in WMS");
+    else parts.push("WMS not checked");
+    parts.push(status.in_asm_list ? "In ASM list" : "Not in ASM list");
+    const fixes = status.fixes || [];
+    return (
+      <span className="flex flex-col gap-0.5 text-[13px]">
+        <span className={status.state === "in_wms" ? "text-ink" : "text-secondary"}>{parts.join(" · ")}</span>
+        {(status.notes || []).map((note) => (
+          <span key={note} className="text-secondary">
+            {note}
+          </span>
+        ))}
+        <span className="inline-flex flex-wrap gap-3">
+          {fixes.includes("create") && status.state === "missing" ? (
+            <button type="button" className="press text-secondary hover:text-ink" onClick={onCreate}>
+              Create in WMS
+            </button>
+          ) : null}
+          {fixes.includes("pull") && onPull ? (
+            <button type="button" className="press text-secondary hover:text-ink" onClick={onPull}>
+              Pull from WMS
+            </button>
+          ) : null}
+          {fixes.includes("push") && onPush ? (
+            <button type="button" className="press text-secondary hover:text-ink" onClick={onPush}>
+              Push to ASM
+            </button>
+          ) : null}
+        </span>
+      </span>
+    );
+  }
   if (status?.state === "in_wms") {
     return (
       <span className="inline-flex flex-wrap items-center gap-2 text-[13px]">
@@ -89,7 +128,7 @@ export function SkuPage() {
   const [open, setOpen] = useState(false);
   const [editing, setEditing] = useState<Sku | null>(null);
   const [form, setForm] = useState(EMPTY);
-  const [confirming, setConfirming] = useState(false);
+  const [deleting, setDeleting] = useState(false);
   const [asmHint, setAsmHint] = useState("");
   const asmTyped = useRef(false);
   const asmAuto = useRef("");
@@ -139,7 +178,6 @@ export function SkuPage() {
     asmTyped.current = false;
     asmAuto.current = "";
     setAsmHint("");
-    setConfirming(false);
     setOpen(true);
   }
 
@@ -156,7 +194,6 @@ export function SkuPage() {
     asmTyped.current = Boolean(row.asm_sku);
     asmAuto.current = "";
     setAsmHint("");
-    setConfirming(false);
     setOpen(true);
   }
 
@@ -205,18 +242,6 @@ export function SkuPage() {
     }
   }
 
-  async function onDelete() {
-    if (!editing) return;
-    if (!confirming) {
-      setConfirming(true);
-      return;
-    }
-    await deleteSku(editing.id);
-    setOpen(false);
-    await reload();
-    setNotice("Product deleted");
-  }
-
   async function onExport() {
     const data = await exportSkus();
     const blob = new Blob([JSON.stringify(data.skus, null, 2)], { type: "application/json" });
@@ -262,7 +287,7 @@ export function SkuPage() {
       const applied = result.applied ?? 0;
       setMatch(result);
       await reload();
-      setNotice(applied === 1 ? "Matched 1 product from WMS" : `Matched ${applied} products from WMS`);
+      setNotice(applied === 1 ? "Pulled 1 product from WMS" : `Pulled ${applied} products from WMS`);
     } catch (err) {
       setMatchError(err instanceof Error ? err.message : "Could not apply the match");
     } finally {
@@ -306,13 +331,13 @@ export function SkuPage() {
         </label>
         <Button type="button" tone="quiet" className="inline-flex items-center gap-2" onClick={onMatchPreview}>
           <Link2 size={16} strokeWidth={1.5} />
-          Match from WMS
+          Pull from WMS
         </Button>
         <Button type="button" tone="quiet" onClick={() => setSyncNowOpen(true)}>
-          Sync now
+          Push to ASM
         </Button>
         <Button type="button" tone="quiet" onClick={() => loadWmsStatus(true)}>
-          Refresh WMS
+          Refresh
         </Button>
         <Button type="button" onClick={openNew}>
           Add product
@@ -334,10 +359,10 @@ export function SkuPage() {
       {notice ? <Notice tone="ok">{notice}</Notice> : null}
       {error ? <Notice tone="err">{error}</Notice> : null}
       {matchOpen ? (
-        <section className="panel flex flex-col gap-4 p-4" aria-label="Match from WMS">
+        <section className="panel flex flex-col gap-4 p-4" aria-label="Pull from WMS">
           <div className="flex flex-wrap items-center gap-3">
             <Link2 size={16} strokeWidth={1.5} />
-            <h2 className="mr-auto font-medium">Match from WMS</h2>
+            <h2 className="mr-auto font-medium">Pull from WMS</h2>
             {match?.available ? (
               <Button type="button" onClick={onMatchApply} disabled={matchBusy || match.change_count === 0}>
                 {match.change_count === 1 ? "Apply 1 change" : `Apply ${match.change_count} changes`}
@@ -464,6 +489,13 @@ export function SkuPage() {
           </button>
         </p>
       ) : null}
+      {wmsStatus?.summary ? (
+        <p className="text-[13px] text-secondary" aria-label="Comparison summary">
+          <span className="num">{wmsStatus.summary.in_sync}</span> in sync · <span className="num">{wmsStatus.summary.differences}</span> with differences ·{" "}
+          <span className="num">{wmsStatus.summary.only_in_app}</span> only in app · <span className="num">{wmsStatus.summary.only_in_wms_or_asm}</span> only in WMS/ASM
+          {!wmsStatus.checked ? " · WMS not checked, compared with the ASM list only" : ""}
+        </p>
+      ) : null}
       <div className="panel min-h-0 flex-1 overflow-auto">
         <table className="w-full border-collapse text-left">
           <thead className="sticky top-0 bg-card text-secondary">
@@ -491,7 +523,7 @@ export function SkuPage() {
                 <td className="num px-4 py-3">{row.asm_sku}</td>
                 <td className="num px-4 py-3">{row.uom}</td>
                 <td className="px-4 py-3">
-                  <WmsCell row={row} status={wmsStatus?.rows.find((item) => item.id === row.id)} loaded={wmsStatus !== null || wmsStatusError} onCreate={() => setWmsFor(row)} />
+                  <WmsCell row={row} status={wmsStatus?.rows.find((item) => item.id === row.id)} loaded={wmsStatus !== null || wmsStatusError} onCreate={() => setWmsFor(row)} onPull={onMatchPreview} onPush={() => setSyncNowOpen(true)} />
                 </td>
                 <td className="px-4 py-3 text-right">
                   <button type="button" className="press text-secondary hover:text-ink" onClick={() => openEdit(row)}>
@@ -503,6 +535,59 @@ export function SkuPage() {
           </tbody>
         </table>
       </div>
+      {wmsStatus && ((wmsStatus.only_in_wms?.length || 0) + (wmsStatus.only_in_asm?.length || 0) > 0) ? (
+        <details className="text-[13px] text-secondary">
+          <summary className="cursor-pointer">
+            Items with no app row: <span className="num">{wmsStatus.only_in_wms?.length || 0}</span> only in WMS,{" "}
+            <span className="num">{wmsStatus.only_in_asm?.length || 0}</span> only in ASM
+          </summary>
+          <div className="mt-2 grid gap-3 sm:grid-cols-2">
+            {(wmsStatus.only_in_wms?.length || 0) > 0 ? (
+              <div>
+                <p className="text-ink">Only in WMS</p>
+                <ul>
+                  {wmsStatus.only_in_wms?.map((item) => (
+                    <li key={item.barcode}>
+                      <span className="num">{item.barcode}</span>
+                      {item.wms_entity_id ? " (#" + item.wms_entity_id + ")" : ""}
+                      {item.name ? " · " + item.name : ""}
+                      {item.code ? " · " + item.code : ""}
+                      {item.in_asm_list ? " · in ASM list" : " · not in ASM list"}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            ) : null}
+            {(wmsStatus.only_in_asm?.length || 0) > 0 ? (
+              <div>
+                <p className="text-ink">Only in ASM</p>
+                <ul>
+                  {wmsStatus.only_in_asm?.map((item) => (
+                    <li key={item.barcode}>
+                      <span className="num">{item.barcode}</span>
+                      {item.code ? " · " + item.code : ""}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            ) : null}
+          </div>
+        </details>
+      ) : null}
+      {deleting && editing ? (
+        <DeleteDialog
+          sku={editing}
+          status={wmsStatus?.rows.find((item) => item.id === editing.id)}
+          onClose={() => setDeleting(false)}
+          onDone={(text) => {
+            setDeleting(false);
+            setOpen(false);
+            loadWmsStatus(true);
+            reload().catch(() => undefined);
+            setNotice(text);
+          }}
+        />
+      ) : null}
       {syncNowOpen ? <SyncNowDialog onClose={() => setSyncNowOpen(false)} /> : null}
       {wmsFor ? (
         <CreateInWmsDialog
@@ -561,8 +646,8 @@ export function SkuPage() {
                 Save
               </Button>
               {editing ? (
-                <Button type="button" tone="quiet" onClick={onDelete}>
-                  {confirming ? "Confirm delete" : "Delete"}
+                <Button type="button" tone="quiet" onClick={() => setDeleting(true)}>
+                  Delete
                 </Button>
               ) : null}
             </div>

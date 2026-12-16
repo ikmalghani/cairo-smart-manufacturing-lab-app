@@ -1,7 +1,7 @@
-"""Force the WMS-to-ASM master barcode sync now ("Sync now").
+"""Force the WMS-to-ASM master barcode sync now ("Push to ASM").
 
 Reads the barcode list from the WMS web API, compares it with the latest WMS master message in the MQTT log, and,
-ONLY when the user confirms the Sync now dialog, publishes one full sync on WMS/asm/master/barcode.
+ONLY when the user confirms the Push to ASM dialog, publishes one full sync on WMS/asm/master/barcode.
 This is the second approved exception to the rule that the console does not publish (the first is Waves).
 Nothing here publishes unless publish_sync() is called by POST /api/wms/sync-now.
 """

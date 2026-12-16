@@ -1236,7 +1236,7 @@ def verify_wms_status(client, web) -> None:
     """SKU database WMS column: live check against a fake WMS that runs only inside this test."""
     import http.server
 
-    wms = {"down": False, "lists": 0}
+    wms = {"down": False, "lists": 0, "deletes": [], "delete_fail": False, "already": False}
     materials = [
         {"EntityId": 13, "MaterialSku": [{"Sku": "Ammeltz", "UomCode": "EA", "QtyPerUom": 1, "MaterialBarcode": [{"Barcode": "4987072048511"}]}]},
         {"EntityId": 20, "MaterialSku": [{"Sku": "test", "UomCode": "EA", "QtyPerUom": 1, "MaterialBarcode": [{"Barcode": "000"}]}]},
@@ -1262,7 +1262,17 @@ def verify_wms_status(client, web) -> None:
 
         def do_POST(self):
             n = int(self.headers.get("Content-Length") or 0)
-            self.rfile.read(n)
+            raw = self.rfile.read(n)
+            if self.path == "/Services/Material/MasterRecord/Delete":
+                # Confirmed WMS delete call: {"EntityId": id} answers 200 {"WasAlreadyDeleted": false}.
+                body = json.loads(raw or b"{}")
+                wms["deletes"].append(body)
+                if wms["delete_fail"]:
+                    return self._send(500, {"Error": {"Code": "Server", "Message": "Item is used by a wave"}})
+                if wms["already"]:
+                    return self._send(200, {"WasAlreadyDeleted": True})
+                materials[:] = [m for m in materials if m["EntityId"] != body.get("EntityId")]
+                return self._send(200, {"WasAlreadyDeleted": False})
             if wms["down"]:
                 return self._send(500, {"Error": {"Code": "Server", "Message": "WMS is down"}})
             if self.path == "/Account/Login":
@@ -1332,6 +1342,83 @@ def verify_wms_status(client, web) -> None:
         made = client.post("/api/skus", json={"sku": "manual_asm", "name": "Manual", "barcode": "9551000000123", "uom": "EA", "asm_sku": "200200"})
         listed = next(r for r in client.get("/api/skus").json()["skus"] if r["sku"] == "manual_asm")
         check("manual asm sku kept on add", made.status_code == 200 and made.json()["asm_sku"] == "200200" and listed["asm_sku"] == "200200", str(listed))
+
+        # Three-way check: app DB, WMS, ASM (latest master).
+        conn.execute("UPDATE skus SET asm_sku = '130130' WHERE id = ?", (ids["ws_ammeltz"],))
+        conn.execute(
+            "INSERT INTO mqtt_log (received_at, topic, qos, retain, payload_size, payload_text, payload_base64, truncated) VALUES (?, 'WMS/asm/master/barcode', 0, 0, 10, ?, 0, 0)",
+            (web.iso_now(), json.dumps({"id": 7, "syncType": "full", "barcodes": [
+                {"sku": "130130", "uom": "EA", "barcode": "4987072048511", "qtyPerUom": 1},
+                {"sku": "990990", "uom": "EA", "barcode": "9551000000777", "qtyPerUom": 1},
+            ]})),
+        )
+        conn.commit()
+        three = client.get("/api/skus/wms-status?refresh=true").json()
+        trows = {r["id"]: r for r in three["rows"]}
+        ok_row = trows[ids["ws_ammeltz"]]
+        check("three-way in sync", ok_row["group"] == "in_sync" and ok_row["notes"] == [], str(ok_row))
+        shared = trows[ids["ws_shared_a"]]
+        check(
+            "three-way in WMS but not in ASM suggests Push to ASM",
+            shared["group"] == "differences" and any("not yet in the ASM list" in n for n in shared["notes"]) and "push" in shared["fixes"],
+            str(shared),
+        )
+        check("three-way shared barcode lists the other row", shared["shared_with"] == ["ws_shared_b"], str(shared["shared_with"]))
+        only_app = trows[ids["ws_missing"]]
+        check("three-way only in app suggests Create in WMS", only_app["group"] == "only_in_app" and only_app["fixes"] == ["create"], str(only_app))
+        check(
+            "three-way only in WMS and only in ASM lists",
+            any(i["barcode"] == "000" and i["wms_entity_id"] == 20 for i in three["only_in_wms"])
+            and not any(i["barcode"] == "8993175540797" for i in three["only_in_asm"])
+            and [i["barcode"] for i in three["only_in_asm"]] == ["9551000000777"],
+            str((three["only_in_wms"], three["only_in_asm"])),
+        )
+        summ = three["summary"]
+        check("three-way summary counts", summ["in_sync"] >= 1 and summ["differences"] >= 2 and summ["only_in_app"] >= 1 and summ["only_in_wms_or_asm"] == len(three["only_in_wms"]) + 1, str(summ))
+        conn.execute("UPDATE skus SET asm_sku = '000' WHERE id = ?", (ids["ws_ammeltz"],))
+        conn.commit()
+        diff = {r["id"]: r for r in client.get("/api/skus/wms-status").json()["rows"]}[ids["ws_ammeltz"]]
+        check(
+            "three-way ASM code mismatch suggests Pull from WMS",
+            diff["group"] == "differences" and "ASM code differs: app 000, " in " ".join(diff["notes"]) and "pull" in diff["fixes"],
+            str(diff),
+        )
+        conn.execute("UPDATE skus SET asm_sku = '130130', asm_description = 'Wrong name' WHERE id = ?", (ids["ws_ammeltz"],))
+        conn.commit()
+        desc = {r["id"]: r for r in client.get("/api/skus/wms-status").json()["rows"]}[ids["ws_ammeltz"]]
+        check("three-way description mismatch", any(n.startswith("Description differs") for n in desc["notes"]) and "pull" in desc["fixes"], str(desc))
+        conn.execute("UPDATE skus SET asm_description = '' WHERE id = ?", (ids["ws_ammeltz"],))
+        conn.commit()
+
+        # Delete in app and WMS (confirmed endpoint), success, already deleted, failure, wrong id.
+        client.get("/api/skus/wms-status?refresh=true")
+        fail_id = client.post("/api/skus", json={"sku": "del_fail", "name": "del", "barcode": "000", "uom": "EA"}).json()["id"]
+        client.get("/api/skus/wms-status?refresh=true")
+        wms["delete_fail"] = True
+        bad = client.post(f"/api/skus/{fail_id}/delete-wms", json={"entity_id": 20})
+        kept = conn.execute("SELECT COUNT(*) FROM skus WHERE id = ?", (fail_id,)).fetchone()[0]
+        check("delete in WMS failure keeps the app row", bad.status_code >= 400 and "Item is used by a wave" in bad.text and kept == 1, bad.text)
+        wms["delete_fail"] = False
+        wrong = client.post(f"/api/skus/{fail_id}/delete-wms", json={"entity_id": 99})
+        check("delete in WMS refuses an unlinked id", wrong.status_code == 409 and wms["deletes"][-1] == {"EntityId": 20}, wrong.text)
+        good = client.post(f"/api/skus/{fail_id}/delete-wms", json={"entity_id": 20})
+        gone = conn.execute("SELECT COUNT(*) FROM skus WHERE id = ?", (fail_id,)).fetchone()[0]
+        check(
+            "delete in WMS success deletes the app row",
+            good.status_code == 200 and good.json()["was_already_deleted"] is False and gone == 0 and not any(m["EntityId"] == 20 for m in materials),
+            good.text,
+        )
+        already_id = client.post("/api/skus", json={"sku": "del_already", "name": "del", "barcode": "9551002100021", "uom": "EA"}).json()["id"]
+        client.get("/api/skus/wms-status?refresh=true")
+        wms["already"] = True
+        already = client.post(f"/api/skus/{already_id}/delete-wms", json={"entity_id": 21})
+        gone = conn.execute("SELECT COUNT(*) FROM skus WHERE id = ?", (already_id,)).fetchone()[0]
+        check("delete already gone in WMS still deletes the app row", already.status_code == 200 and already.json()["was_already_deleted"] is True and gone == 0, already.text)
+        wms["already"] = False
+        unlinked = client.post("/api/skus", json={"sku": "del_unlinked", "name": "del", "barcode": "9559999999991", "uom": "EA"}).json()["id"]
+        nolink = client.post(f"/api/skus/{unlinked}/delete-wms", json={"entity_id": 1})
+        check("delete in WMS not offered for an unlinked row", nolink.status_code == 409)
+        client.delete(f"/api/skus/{unlinked}")
 
         # WMS unreachable or failing: fall back to stored ids, unknown items are not checked.
         wms["down"] = True
