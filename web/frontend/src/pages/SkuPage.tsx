@@ -15,6 +15,7 @@ import {
 } from "../api";
 import { CreateInWmsDialog, WmsBadges } from "../components/CreateInWmsDialog";
 import { DeleteDialog } from "../components/DeleteDialog";
+import { UpdateInWmsDialog } from "../components/UpdateInWmsDialog";
 import { SyncNowDialog } from "../components/SyncNowDialog";
 import type { OutletContext } from "../components/Shell";
 import { Button, Field, Notice, SelectInput, TextInput } from "../components/ui";
@@ -55,6 +56,7 @@ function WmsCell({
   onCreate,
   onPull,
   onPush,
+  onUpdate,
 }: {
   row: Sku;
   status: WmsStatusRow | undefined;
@@ -62,6 +64,7 @@ function WmsCell({
   onCreate: () => void;
   onPull?: () => void;
   onPush?: () => void;
+  onUpdate: () => void;
 }) {
   const quiet = "text-[13px] text-muted";
   if (!row.barcode) return <span className={quiet}>No barcode</span>;
@@ -82,7 +85,12 @@ function WmsCell({
           </span>
         ))}
         <span className="inline-flex flex-wrap gap-3">
-          {fixes.includes("create") && status.state === "missing" ? (
+          {status.update_in_wms ? (
+            <button type="button" className="press text-secondary hover:text-ink" onClick={onUpdate}>
+              Update in WMS
+            </button>
+          ) : null}
+          {fixes.includes("create") && status.state === "missing" && !status.material_match ? (
             <button type="button" className="press text-secondary hover:text-ink" onClick={onCreate}>
               Create in WMS
             </button>
@@ -108,6 +116,16 @@ function WmsCell({
         {status.in_asm_list ? <span className="text-secondary">In ASM list</span> : null}
       </span>
     );
+  }
+  if (status?.state === "missing" && status.update_in_wms) {
+    return (
+      <button type="button" className="press text-[13px] text-secondary hover:text-ink" onClick={onUpdate}>
+        Update in WMS
+      </button>
+    );
+  }
+  if (status?.state === "missing" && status.material_match) {
+    return <span className={quiet}>Not in WMS by barcode · material number matches #{status.material_match.material_id}</span>;
   }
   if (status?.state === "missing") {
     return (
@@ -135,6 +153,7 @@ export function SkuPage() {
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [wmsFor, setWmsFor] = useState<Sku | null>(null);
+  const [updateFor, setUpdateFor] = useState<Sku | null>(null);
   const [syncNowOpen, setSyncNowOpen] = useState(false);
   const [wmsStatus, setWmsStatus] = useState<WmsStatus | null>(null);
   const [wmsStatusError, setWmsStatusError] = useState(false);
@@ -530,7 +549,7 @@ export function SkuPage() {
                 <td className="num px-4 py-3">{row.asm_sku}</td>
                 <td className="num px-4 py-3">{row.uom}</td>
                 <td className="px-4 py-3">
-                  <WmsCell row={row} status={wmsStatus?.rows.find((item) => item.id === row.id)} loaded={wmsStatus !== null || wmsStatusError} onCreate={() => setWmsFor(row)} onPull={onMatchPreview} onPush={() => setSyncNowOpen(true)} />
+                  <WmsCell row={row} status={wmsStatus?.rows.find((item) => item.id === row.id)} loaded={wmsStatus !== null || wmsStatusError} onCreate={() => setWmsFor(row)} onPull={onMatchPreview} onPush={() => setSyncNowOpen(true)} onUpdate={() => setUpdateFor(row)} />
                 </td>
                 <td className="px-4 py-3 text-right">
                   <button type="button" className="press text-secondary hover:text-ink" onClick={() => openEdit(row)}>
@@ -589,6 +608,18 @@ export function SkuPage() {
           onDone={(text) => {
             setDeleting(false);
             setOpen(false);
+            loadWmsStatus(true);
+            reload().catch(() => undefined);
+            setNotice(text);
+          }}
+        />
+      ) : null}
+      {updateFor ? (
+        <UpdateInWmsDialog
+          sku={updateFor}
+          onClose={() => setUpdateFor(null)}
+          onUpdated={(text) => {
+            setUpdateFor(null);
             loadWmsStatus(true);
             reload().catch(() => undefined);
             setNotice(text);

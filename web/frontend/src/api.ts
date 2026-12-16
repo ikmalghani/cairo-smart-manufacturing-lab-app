@@ -186,6 +186,8 @@ export type WmsStatusRow = {
   shared_with?: string[];
   notes?: string[];
   fixes?: ("pull" | "push" | "create")[];
+  material_match?: { material_id: number | null; material_number: string; count: number; barcodes: string[] } | null;
+  update_in_wms?: boolean;
   group?: "in_sync" | "differences" | "only_in_app" | "no_barcode";
 };
 export type OutsideItem = { barcode: string; name?: string; code: string; wms_entity_id?: number | null; in_asm_list?: boolean };
@@ -203,3 +205,16 @@ export const getWmsStatus = (refresh = false) => request<WmsStatus>("/api/skus/w
 
 export type AsmCodeSuggestion = { barcode: string; asm_sku: string; source: "master" | "wms" | "not_in_wms" | "unknown" | "no_barcode"; hint: string; rule_confirmed: boolean };
 export const getAsmCode = (barcode: string) => request<AsmCodeSuggestion>("/api/skus/asm-code?barcode=" + encodeURIComponent(barcode));
+
+export type UpdateInWmsPlan = {
+  sku: string;
+  barcode: string;
+  material: { entity_id: number; material_number: string } | null;
+  changes: { field: string; current: string; new: string }[];
+  shared_with?: string[];
+  blocked: string | null;
+  blockers: string[];
+};
+export const previewUpdateInWms = (id: number) => request<UpdateInWmsPlan>(`/api/skus/${id}/update-in-wms`);
+export const updateInWms = (id: number) =>
+  request<{ ok: boolean; entity_id: number; note: string }>(`/api/skus/${id}/update-in-wms`, { method: "POST", body: "{}" });

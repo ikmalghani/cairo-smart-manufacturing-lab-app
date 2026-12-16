@@ -228,6 +228,16 @@ const SECTIONS: Section[] = [
         ],
       },
       {
+        title: "Update in WMS",
+        steps: [
+          <>If you changed a product's barcode in the app, and a WMS material has the same material number as the app SKU, the row shows <B>Update in WMS</B> instead of <B>Create in WMS</B>.</>,
+          <>Press <B>Update in WMS</B>. The dialog shows the WMS material and the barcode change. Press <B>Update in WMS</B> again to confirm.</>,
+          <>Only the barcode is changed. If the WMS item has several SKU rows or barcodes, it refuses instead of guessing.</>,
+          <>The ASM receives the change at the next WMS sync, or when you press <B>Push to ASM</B>.</>,
+          <>The WMS update call is assumed and not yet confirmed. If it fails, copy the error shown and, if possible, the save request from the WMS page's Network tab.</>,
+        ],
+      },
+      {
         title: "Pull from WMS",
         steps: [
           <>Press <B>Pull from WMS</B>.</>,

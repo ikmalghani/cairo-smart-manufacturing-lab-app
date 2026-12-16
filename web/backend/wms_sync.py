@@ -275,7 +275,27 @@ def fetch_barcodes(settings: dict) -> dict:
                 log.debug("WMS fields for barcode %s (material #%s, %s): %s", e["barcode"], e["material_id"], source, e.get("raw_fields"))
     except wms_client.WmsError as exc:
         raise SyncError(exc.status if exc.status in (400, 401, 503) else 502, exc.message) from exc
-    return {"entries": entries, "materials": len(materials), "source": source}
+    listed = []
+    for material in detailed:
+        listed.append(
+            {
+                "material_id": _int(_get(material, "EntityId", "Id", "ID", "MaterialId")),
+                "material_number": _text(_get(material, "MaterialNumber")),
+                "skus": [
+                    {
+                        "barcodes": [
+                            _text(_get(b, "Barcode")) if isinstance(b, dict) else _text(b)
+                            for b in (_get(sku, "MaterialBarcode", "MaterialBarcodes") or [])
+                        ]
+                        if isinstance(_get(sku, "MaterialBarcode", "MaterialBarcodes"), list)
+                        else None,
+                    }
+                    for sku in (_children(material) or [])
+                    if isinstance(sku, dict)
+                ],
+            }
+        )
+    return {"entries": entries, "materials": len(materials), "source": source, "material_list": listed}
 
 
 def _latest_master_full() -> tuple[dict | None, list[dict]]:

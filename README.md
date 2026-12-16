@@ -140,6 +140,16 @@ The description compared is the app's own `asm_description` of that row, against
 
 The WMS item list is cached for 60 seconds for automatic loads. **Refresh** bypasses that cache and reads the WMS again, using Retrieve for each material so a rename is not missed if the List child rows lag behind. `fetch_barcodes` and Retrieve keep no cache of their own. The page shows **Checked at HH:MM:SS** for the read it displays. At debug level the console log records the raw WMS `Sku`, `Description`, `MaterialDescription` and `MaterialNumber` per barcode (no passwords). If the WMS cannot be read, the app is still compared with the ASM list and the page says the WMS was not checked. Refresh only reads; nothing is published.
 
+### Update in WMS
+
+**Update in WMS** pushes a barcode changed in the app to the WMS. It matches the app row's SKU (the SKU column, not the product name) to the WMS material-level `MaterialNumber`, compared trimmed and case-sensitive. The action appears on a row only when a WMS material with that material number exists and the app barcode is not among that material's barcodes. It replaces **Create in WMS** in that case, so a barcode change does not lead to a duplicate material.
+
+The dialog shows the WMS material (#id and material number) and the barcode change from current to new. Nothing is written until **Update in WMS** is confirmed. The console reads the material with MasterRecord/Retrieve, changes only the barcode in its MaterialSku `MaterialBarcode`, and sends the whole retrieved entity back, with all other fields and children unchanged. If the material has several SKU rows, or the SKU row has several barcodes, or several materials share the material number, it refuses with a message instead of guessing. Description and UOM are not changed.
+
+The write is `POST /Services/Material/MasterRecord/Update` with `{"EntityId": id, "Entity": {...}}`, using the same sign-in, cookies and CSRF token as Create and Delete. **This Update endpoint is assumed** from the Serenity convention; it has not been confirmed from a capture. If it fails, the dialog shows the WMS error and the step, and the console log records the answer (without the password). To confirm the endpoint, open the WMS item master in a browser, press F12 and open the Network tab, save the item after editing it, and copy the request URL, method and JSON body of the save call (remove cookies).
+
+After success the WMS status is read again without the cache. Nothing is published: the ASM receives the change at the next WMS sync, or when you press **Push to ASM**.
+
 ### Delete
 
 **Delete** on a product opens a dialog with **Delete in app only** and, when the row's barcode was found in the WMS, **Delete in app and WMS** (showing the WMS #id and item name). If other app rows share the barcode, the dialog says they point to the same WMS item. The ASM keeps the item until the next WMS sync or Push to ASM.

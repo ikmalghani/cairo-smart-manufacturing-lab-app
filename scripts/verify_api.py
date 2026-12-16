@@ -1236,7 +1236,7 @@ def verify_wms_status(client, web) -> None:
     """SKU database WMS column: live check against a fake WMS that runs only inside this test."""
     import http.server
 
-    wms = {"down": False, "lists": 0, "deletes": [], "delete_fail": False, "already": False, "retrieves": 0, "stale_list": False}
+    wms = {"down": False, "lists": 0, "deletes": [], "delete_fail": False, "already": False, "retrieves": 0, "stale_list": False, "updates": [], "update_fail": False}
     materials = [
         {"EntityId": 13, "MaterialSku": [{"Sku": "Ammeltz", "UomCode": "EA", "QtyPerUom": 1, "MaterialBarcode": [{"Barcode": "4987072048511"}]}]},
         {"EntityId": 20, "MaterialDescription": "000", "MaterialSku": [{"Sku": "000", "Description": "000", "UomCode": "EA", "QtyPerUom": 1, "MaterialBarcode": [{"Barcode": "000"}]}]},
@@ -1288,6 +1288,16 @@ def verify_wms_status(client, web) -> None:
                             m["MaterialSku"][0]["Description"] = "000"
                     return self._send(200, {"Entities": stale})
                 return self._send(200, {"Entities": materials})
+            if self.path == "/Services/Material/MasterRecord/Update":
+                # ASSUMED Serenity Update: {"EntityId": id, "Entity": {...}}.
+                body = json.loads(raw or b"{}")
+                wms["updates"].append(body)
+                if wms["update_fail"]:
+                    return self._send(500, {"Error": {"Code": "Server", "Message": "Update refused by the WMS"}})
+                for i, m in enumerate(materials):
+                    if m["EntityId"] == body.get("EntityId"):
+                        materials[i] = dict(body.get("Entity") or {}, EntityId=m["EntityId"])
+                return self._send(200, {"EntityId": body.get("EntityId")})
             if self.path == "/Services/Material/MasterRecord/Retrieve":
                 wms["retrieves"] += 1
                 entity_id = json.loads(raw or b"{}").get("EntityId")
@@ -1482,6 +1492,67 @@ def verify_wms_status(client, web) -> None:
         nolink = client.post(f"/api/skus/{unlinked}/delete-wms", json={"entity_id": 1})
         check("delete in WMS not offered for an unlinked row", nolink.status_code == 409)
         client.delete(f"/api/skus/{unlinked}")
+
+        # Update in WMS: app SKU equals WMS MaterialNumber.
+        for m in materials:
+            if m["EntityId"] == 13:
+                m["MaterialNumber"] = "ws_ammeltz"
+        materials.append({"EntityId": 30, "MaterialNumber": "ambig", "MaterialSku": [
+            {"Sku": "a", "UomCode": "EA", "MaterialBarcode": [{"Barcode": "30001"}]},
+            {"Sku": "b", "UomCode": "EA", "MaterialBarcode": [{"Barcode": "30002"}]},
+        ]})
+        materials.append({"EntityId": 31, "MaterialNumber": "multibar", "MaterialSku": [
+            {"Sku": "m", "UomCode": "EA", "MaterialBarcode": [{"Barcode": "31001"}, {"Barcode": "31002"}]},
+        ]})
+        upd_id = client.post("/api/skus", json={"sku": "ws_ammeltz", "name": "x", "barcode": "tmp", "uom": "EA"}).json().get("id")
+        client.delete(f"/api/skus/{upd_id}")
+        client.put(f"/api/skus/{ids['ws_ammeltz']}", json={"sku": "ws_ammeltz", "name": "ws_ammeltz", "barcode": "4987072048999", "uom": "EA"})
+        amb = client.post("/api/skus", json={"sku": "ambig", "name": "ambig", "barcode": "30009", "uom": "EA"}).json()["id"]
+        multi = client.post("/api/skus", json={"sku": "multibar", "name": "multibar", "barcode": "31009", "uom": "EA"}).json()["id"]
+        st = {r["id"]: r for r in client.get("/api/skus/wms-status?refresh=true").json()["rows"]}
+        row = st[ids["ws_ammeltz"]]
+        check(
+            "update in WMS offered when material number matches and barcode differs; Create hidden",
+            row["state"] == "missing" and row["update_in_wms"] is True and (row["material_match"] or {}).get("material_id") == 13,
+            str(row),
+        )
+        check("create in WMS still offered without a material number match", st[ids["ws_missing"]]["update_in_wms"] is False and st[ids["ws_missing"]]["material_match"] is None)
+        prev = client.get(f"/api/skus/{ids['ws_ammeltz']}/update-in-wms").json()
+        check(
+            "update in WMS preview",
+            prev["blocked"] is None and prev["material"] == {"entity_id": 13, "material_number": "ws_ammeltz"}
+            and prev["changes"] == [{"field": "Barcode", "current": "4987072048511", "new": "4987072048999"}] and wms["updates"] == [],
+            str(prev),
+        )
+        wms["update_fail"] = True
+        failed = client.post(f"/api/skus/{ids['ws_ammeltz']}/update-in-wms")
+        check("update in WMS failure shows the WMS message", failed.status_code >= 400 and "Update refused by the WMS" in failed.text, failed.text)
+        wms["update_fail"] = False
+        done = client.post(f"/api/skus/{ids['ws_ammeltz']}/update-in-wms")
+        sent = wms["updates"][-1]
+        mat13 = next(m for m in materials if m["EntityId"] == 13)
+        check(
+            "update in WMS success keeps other fields and children",
+            done.status_code == 200 and sent["EntityId"] == 13 and sent["Entity"]["MaterialNumber"] == "ws_ammeltz"
+            and sent["Entity"]["MaterialSku"][0]["Sku"] == "Ammeltz"
+            and mat13["MaterialSku"][0]["MaterialBarcode"][0]["Barcode"] == "4987072048999" and "Push to ASM" in done.json()["note"],
+            done.text,
+        )
+        after = {r["id"]: r for r in client.get("/api/skus/wms-status").json()["rows"]}[ids["ws_ammeltz"]]
+        check("update in WMS refreshes the row status", after["state"] == "in_wms" and after["update_in_wms"] is False, str(after))
+        nomatch = client.get(f"/api/skus/{ids['ws_missing']}/update-in-wms").json()
+        nomatch_post = client.post(f"/api/skus/{ids['ws_missing']}/update-in-wms")
+        check("update in WMS no match", nomatch["material"] is None and "No WMS material" in (nomatch["blocked"] or "") and nomatch_post.status_code == 409, str(nomatch))
+        n_updates = len(wms["updates"])
+        a1 = client.post(f"/api/skus/{amb}/update-in-wms")
+        a2 = client.post(f"/api/skus/{multi}/update-in-wms")
+        check(
+            "update in WMS refuses ambiguous SKU rows or barcodes",
+            a1.status_code == 409 and "SKU rows" in a1.text and a2.status_code == 409 and "barcodes" in a2.text and len(wms["updates"]) == n_updates,
+            a1.text + " | " + a2.text,
+        )
+        for x in (amb, multi):
+            client.delete(f"/api/skus/{x}")
 
         # WMS unreachable or failing: fall back to stored ids, unknown items are not checked.
         wms["down"] = True

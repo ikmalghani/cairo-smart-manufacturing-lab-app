@@ -18,6 +18,10 @@ CREATE_PATH = "/Services/Material/MasterRecord/Create"
 # Confirmed from a capture of the WMS: POST /Services/Material/MasterRecord/Delete with {"EntityId": id} answers
 # HTTP 200 with {"WasAlreadyDeleted": false}. The same login, cookies and CSRF flow as Create are used.
 DELETE_PATH = "/Services/Material/MasterRecord/Delete"
+# ASSUMPTION: the Update endpoint was not confirmed live. This is the standard Serenity convention
+# (Services/<Module>/<Page>/Update with {"EntityId": id, "Entity": {...}}), used with the same login and CSRF flow
+# as the confirmed Create, Delete and Retrieve calls.
+UPDATE_PATH = "/Services/Material/MasterRecord/Update"
 LOGIN_PATH = "/Account/Login"
 UOM_IDS = {"EA": 1}
 AUTH_COOKIE_PART = "AspNetAuth"

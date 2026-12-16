@@ -1271,6 +1271,7 @@ def sku_wms_status(refresh: bool = False) -> dict:
                 "by_barcode": by_barcode,
                 "source": data["source"],
                 "entries": data["entries"],
+                "material_list": data.get("material_list") or [],
             }
         except wms_sync.SyncError as exc:
             fetched = {"checked": False, "reason": exc.message, "by_barcode": {}, "source": None}
@@ -1309,6 +1310,7 @@ def sku_wms_status(refresh: bool = False) -> dict:
         rows.append(item)
     conn.commit()
     comparison = _three_way(rows, fetched, codes, master_logged)
+    _annotate_material_numbers(rows, fetched)
     return {
         "checked": fetched["checked"],
         "reason": fetched["reason"],
@@ -1563,6 +1565,168 @@ def create_in_wms(sku_id: int, body: WmsCreateIn | None = None) -> dict:
         "SELECT s.*, (SELECT COUNT(*) FROM samples m WHERE m.sku_id = s.id) AS samples FROM skus s WHERE s.id = ?", (sku_id,)
     ).fetchone()
     return {"ok": True, "entity_id": entity, "sku": dict(row), "warnings": plan["warnings"], "note": plan["note"]}
+
+
+def _same_material_number(a: str, b: str) -> bool:
+    """App SKU vs WMS MaterialNumber: trimmed, case-sensitive (SKU labels are identifiers)."""
+    return bool(a.strip()) and a.strip() == b.strip()
+
+
+def _materials_for_sku(sku: str, material_list: list) -> list[dict]:
+    return [m for m in material_list if _same_material_number(sku or "", m.get("material_number") or "")]
+
+
+def _annotate_material_numbers(rows: list[dict], fetched: dict) -> None:
+    """Mark rows whose app SKU equals a WMS MaterialNumber, and whether that material's barcode differs."""
+    listed = fetched.get("material_list") or [] if fetched.get("checked") else []
+    app_rows = {row["id"]: row for row in _sku_rows(None)}
+    for item in rows:
+        item["material_match"] = None
+        item["update_in_wms"] = False
+        if not fetched.get("checked"):
+            continue
+        app = app_rows.get(item["id"], {})
+        found = _materials_for_sku(app.get("sku") or "", listed)
+        if not found:
+            continue
+        barcode = (app.get("barcode") or "").strip()
+        match = found[0]
+        all_barcodes = [b for s in match["skus"] for b in (s["barcodes"] or [])]
+        item["material_match"] = {
+            "material_id": match["material_id"],
+            "material_number": match["material_number"],
+            "count": len(found),
+            "barcodes": all_barcodes,
+        }
+        item["update_in_wms"] = bool(barcode) and barcode not in all_barcodes
+
+
+def _update_plan(sku_id: int) -> dict:
+    """What Update in WMS would change. Reads the WMS only."""
+    conn = db.get_conn()
+    row = conn.execute("SELECT * FROM skus WHERE id = ?", (sku_id,)).fetchone()
+    if row is None:
+        raise HTTPException(404, "SKU was not found")
+    sku = (row["sku"] or "").strip()
+    barcode = (row["barcode"] or "").strip()
+    blockers: list[str] = []
+    if not barcode:
+        blockers.append("This product has no barcode in the app")
+    session = wms_client.session_for(db.get_settings())
+    try:
+        data = wms_sync.fetch_barcodes(db.get_settings())
+    except wms_sync.SyncError as exc:
+        raise HTTPException(exc.status if exc.status in (400, 401, 503) else 502, exc.message) from exc
+    found = _materials_for_sku(sku, data.get("material_list") or [])
+    if not found:
+        blockers.append(f"No WMS material has the material number {sku}")
+        return {"sku": sku, "barcode": barcode, "material": None, "changes": [], "blocked": blockers[0], "blockers": blockers}
+    if len(found) > 1:
+        blockers.append(f"{len(found)} WMS materials have the material number {sku}, so the right one is not clear")
+    match = found[0]
+    entity_id = match["material_id"]
+    try:
+        answer = session.call(wms_sync.RETRIEVE_PATH, {"EntityId": entity_id})
+    except wms_client.WmsError as exc:
+        raise _wms_fail(exc) from exc
+    entity = answer.get("Entity")
+    entity = dict(entity) if isinstance(entity, dict) else None
+    if entity is None:
+        raise HTTPException(502, f"The WMS did not return material #{entity_id}")
+    children = wms_sync._children(entity)
+    if not isinstance(children, list) or not children:
+        blockers.append(f"WMS material #{entity_id} has no SKU rows, so its barcode cannot be changed")
+        children = []
+    target = None
+    if len(children) == 1:
+        target = 0
+    elif len(children) > 1:
+        # Several SKU rows: pick the one holding a barcode that another app row with this SKU... otherwise refuse.
+        candidates = []
+        for index, child in enumerate(children):
+            bars = wms_sync._get(child, "MaterialBarcode", "MaterialBarcodes") if isinstance(child, dict) else None
+            values = [wms_sync._text(wms_sync._get(b, "Barcode")) if isinstance(b, dict) else wms_sync._text(b) for b in bars] if isinstance(bars, list) else []
+            if barcode in values:
+                candidates.append(index)
+        if len(candidates) == 1:
+            target = candidates[0]
+        else:
+            blockers.append(
+                f"WMS material #{entity_id} has {len(children)} SKU rows and none can be matched safely. Change the barcode in the WMS instead."
+            )
+    changes: list[dict] = []
+    new_entity = json.loads(json.dumps(entity))
+    if target is not None:
+        key = "MaterialSku" if "MaterialSku" in new_entity else "MaterialSkus"
+        child = new_entity[key][target]
+        bkey = "MaterialBarcode" if "MaterialBarcode" in child or "MaterialBarcodes" not in child else "MaterialBarcodes"
+        bars = child.get(bkey)
+        if not isinstance(bars, list):
+            bars = []
+        current = [wms_sync._text(wms_sync._get(b, "Barcode")) if isinstance(b, dict) else wms_sync._text(b) for b in bars]
+        if barcode in current:
+            blockers.append(f"The WMS already has barcode {barcode} on this material")
+        elif len(bars) > 1:
+            blockers.append(
+                f"The WMS SKU row has {len(bars)} barcodes ({', '.join(current)}), so which one to replace is not clear. Change it in the WMS instead."
+            )
+        else:
+            if bars and isinstance(bars[0], dict):
+                bars[0]["Barcode"] = barcode
+            elif bars:
+                bars[0] = barcode
+            else:
+                bars.append({"Barcode": barcode, "Description": ""})
+            child[bkey] = bars
+            changes.append({"field": "Barcode", "current": current[0] if current else "", "new": barcode})
+    shared = [
+        other["sku"]
+        for other in conn.execute("SELECT id, sku, barcode FROM skus WHERE id != ?", (sku_id,)).fetchall()
+        if barcode and (other["barcode"] or "").strip() == barcode
+    ]
+    return {
+        "sku": sku,
+        "barcode": barcode,
+        "material": {"entity_id": entity_id, "material_number": wms_sync._text(wms_sync._get(entity, "MaterialNumber"))},
+        "changes": changes,
+        "shared_with": shared,
+        "blocked": blockers[0] if blockers else (None if changes else "Nothing to change"),
+        "blockers": blockers,
+        "body": {"EntityId": entity_id, "Entity": new_entity},
+    }
+
+
+def _public_update_plan(plan: dict) -> dict:
+    return {k: v for k, v in plan.items() if k != "body"}
+
+
+@app.get("/api/skus/{sku_id}/update-in-wms")
+def preview_update_in_wms(sku_id: int) -> dict:
+    """Preview Update in WMS. Reads only."""
+    return _public_update_plan(_update_plan(sku_id))
+
+
+@app.post("/api/skus/{sku_id}/update-in-wms")
+def update_in_wms(sku_id: int) -> dict:
+    """Write the app barcode to the WMS material with the same material number. Never publishes MQTT."""
+    plan = _update_plan(sku_id)
+    if plan["blocked"]:
+        raise HTTPException(409, plan["blocked"])
+    try:
+        wms_client.session_for(db.get_settings()).call(wms_client.UPDATE_PATH, plan["body"])
+    except wms_client.WmsError as exc:
+        raise _wms_fail(exc) from exc
+    with _wms_status_lock:
+        _wms_status_cache.update({"at": 0.0, "key": None, "result": None})
+    conn = db.get_conn()
+    conn.execute("UPDATE skus SET wms_entity_id = ? WHERE id = ?", (plan["material"]["entity_id"], sku_id))
+    conn.commit()
+    return {
+        "ok": True,
+        "entity_id": plan["material"]["entity_id"],
+        "changes": plan["changes"],
+        "note": "The ASM receives the change at the next WMS sync, about every 30 minutes, or when you press Push to ASM.",
+    }
 
 
 class SyncNowIn(BaseModel):
