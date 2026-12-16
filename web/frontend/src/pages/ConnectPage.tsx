@@ -203,67 +203,108 @@ export function ConnectPage() {
           ) : null}
         </div>
       </section>
-      <div className="grid grid-cols-1 gap-4 xl:grid-cols-[minmax(0,1.15fr)_minmax(0,0.95fr)]">
-        <section className="panel flex flex-col gap-4 p-5">
-          <div>
-            <h1 className="font-medium">Raspberry Pi agent</h1>
-            <p className="mt-2 text-secondary">UTM-RPi serves the shared camera, stacklight, DHT11, and NOREAD responder.</p>
-          </div>
-          <div className="grid gap-4 md:grid-cols-[minmax(0,1fr)_120px]">
-            <Field label="Host">
-              <TextInput className="num" value={form.pi_host} onChange={(event) => patch({ pi_host: event.target.value })} />
-            </Field>
-            <Field label="Port">
-              <TextInput className="num" value={form.pi_port} onChange={(event) => patch({ pi_port: event.target.value })} inputMode="numeric" />
-            </Field>
-          </div>
-          <Field label="API token" hint={form.pi_token_set ? "A token is saved. Leave blank to keep it" : "Optional"}>
-            <TextInput
-              type="password"
-              autoComplete="off"
-              value={form.pi_token}
-              placeholder={form.pi_token_set ? "Saved on this station" : ""}
-              onChange={(event) => patch({ pi_token: event.target.value })}
-            />
-          </Field>
-          {form.pi_token_set ? (
-            <button
-              type="button"
-              className="self-start text-[13px] text-secondary hover:text-ink"
-              onClick={() => saveSettings({ clear_pi_token: true }).then((saved) => setForm(fromSettings(saved)))}
-            >
-              Clear saved token
-            </button>
-          ) : null}
-          <div className="flex gap-2">
-            <Button type="button" onClick={onTestPi} disabled={busy}>
-              Test Pi connection
-            </Button>
-          </div>
-          {piResult ? (
-            <div className="rounded-[12px] bg-raised p-4">
-              <Notice tone={piResult.ok ? "ok" : "err"}>{piResult.detail}</Notice>
-              {caps ? (
-                <dl className="mt-4 grid grid-cols-[140px_minmax(0,1fr)] gap-y-2 text-[13px]">
-                  <dt className="text-secondary">Camera</dt>
-                  <dd className="num">{caps.camera ? `Holding ${String(caps.device ?? "/dev/video0")}` : String(caps.camera_error ?? "Camera not found: /dev/video0")}</dd>
-                  <dt className="text-secondary">Format</dt>
-                  <dd className="num">{String(caps.resolution ?? "1280x720")} {String(caps.format ?? "MJPG")}</dd>
-                  <dt className="text-secondary">Stacklight</dt>
-                  <dd className="num">
-                    {caps.gpio_stacklight
-                      ? `${String(caps.stacklight_backend)}${caps.stacklight_chip ? ` ${String(caps.stacklight_chip)}` : ""}`
-                      : String(caps.stacklight_error ?? "Stacklight not found")}
-                  </dd>
-                  <dt className="text-secondary">DHT11</dt>
-                  <dd className="num">{caps.dht11 ? String(caps.dht_backend) : String(caps.dht_error ?? "DHT11 not found")}</dd>
-                  <dt className="text-secondary">Mode</dt>
-                  <dd className="num">{String(caps.mode)}</dd>
-                </dl>
-              ) : null}
+      <div className="grid items-start grid-cols-1 gap-4 xl:grid-cols-[minmax(0,1.15fr)_minmax(0,0.95fr)]">
+        <div className="flex flex-col gap-4">
+          <section className="panel flex flex-col gap-4 p-5">
+            <div>
+              <h1 className="font-medium">Raspberry Pi agent</h1>
+              <p className="mt-2 text-secondary">UTM-RPi serves the shared camera, stacklight, DHT11, and NOREAD responder.</p>
             </div>
-          ) : null}
-        </section>
+            <div className="grid gap-4 md:grid-cols-[minmax(0,1fr)_120px]">
+              <Field label="Host">
+                <TextInput className="num" value={form.pi_host} onChange={(event) => patch({ pi_host: event.target.value })} />
+              </Field>
+              <Field label="Port">
+                <TextInput className="num" value={form.pi_port} onChange={(event) => patch({ pi_port: event.target.value })} inputMode="numeric" />
+              </Field>
+            </div>
+            <Field label="API token" hint={form.pi_token_set ? "A token is saved. Leave blank to keep it" : "Optional"}>
+              <TextInput
+                type="password"
+                autoComplete="off"
+                value={form.pi_token}
+                placeholder={form.pi_token_set ? "Saved on this station" : ""}
+                onChange={(event) => patch({ pi_token: event.target.value })}
+              />
+            </Field>
+            {form.pi_token_set ? (
+              <button
+                type="button"
+                className="self-start text-[13px] text-secondary hover:text-ink"
+                onClick={() => saveSettings({ clear_pi_token: true }).then((saved) => setForm(fromSettings(saved)))}
+              >
+                Clear saved token
+              </button>
+            ) : null}
+            <div className="flex gap-2">
+              <Button type="button" onClick={onTestPi} disabled={busy}>
+                Test Pi connection
+              </Button>
+            </div>
+            {piResult ? (
+              <div className="rounded-[12px] bg-raised p-4">
+                <Notice tone={piResult.ok ? "ok" : "err"}>{piResult.detail}</Notice>
+                {caps ? (
+                  <dl className="mt-4 grid grid-cols-[140px_minmax(0,1fr)] gap-y-2 text-[13px]">
+                    <dt className="text-secondary">Camera</dt>
+                    <dd className="num">{caps.camera ? `Holding ${String(caps.device ?? "/dev/video0")}` : String(caps.camera_error ?? "Camera not found: /dev/video0")}</dd>
+                    <dt className="text-secondary">Format</dt>
+                    <dd className="num">{String(caps.resolution ?? "1280x720")} {String(caps.format ?? "MJPG")}</dd>
+                    <dt className="text-secondary">Stacklight</dt>
+                    <dd className="num">
+                      {caps.gpio_stacklight
+                        ? `${String(caps.stacklight_backend)}${caps.stacklight_chip ? ` ${String(caps.stacklight_chip)}` : ""}`
+                        : String(caps.stacklight_error ?? "Stacklight not found")}
+                    </dd>
+                    <dt className="text-secondary">DHT11</dt>
+                    <dd className="num">{caps.dht11 ? String(caps.dht_backend) : String(caps.dht_error ?? "DHT11 not found")}</dd>
+                    <dt className="text-secondary">Mode</dt>
+                    <dd className="num">{String(caps.mode)}</dd>
+                  </dl>
+                ) : null}
+              </div>
+            ) : null}
+          </section>
+
+          <section className="panel flex flex-col gap-4 p-5">
+            <div>
+              <h2 className="font-medium">WMS web login</h2>
+              <p className="mt-2 text-secondary">
+                Used by Create in WMS to add products. The password is stored on this station and is never shown again or written into the source tree.
+              </p>
+            </div>
+            <Field label="WMS address">
+              <TextInput className="num" value={form.wms_base_url} onChange={(event) => patch({ wms_base_url: event.target.value })} />
+            </Field>
+            <Field label="Username">
+              <TextInput className="num" autoComplete="off" value={form.wms_username} onChange={(event) => patch({ wms_username: event.target.value })} />
+            </Field>
+            <Field label="Password" hint={form.wms_password_set ? "A password is saved. Leave blank to keep it" : "Entered here, not stored in source"}>
+              <TextInput
+                type="password"
+                autoComplete="new-password"
+                value={form.wms_password}
+                placeholder={form.wms_password_set ? "Saved on this station" : ""}
+                onChange={(event) => patch({ wms_password: event.target.value })}
+              />
+            </Field>
+            {form.wms_password_set ? (
+              <button
+                type="button"
+                className="press self-start text-[13px] text-secondary hover:text-ink"
+                onClick={() => saveSettings({ clear_wms_password: true }).then((saved) => setForm(fromSettings(saved)))}
+              >
+                Clear saved password
+              </button>
+            ) : null}
+            <div className="flex flex-wrap gap-2">
+              <Button type="button" tone="quiet" onClick={onTestWms} disabled={busy}>
+                Test WMS login
+              </Button>
+            </div>
+            {wmsResult ? <Notice tone={wmsResult.ok ? "ok" : "err"}>{wmsResult.detail}</Notice> : null}
+          </section>
+        </div>
 
         <section className="panel flex flex-col gap-4 p-5">
           <div>
@@ -327,45 +368,6 @@ export function ConnectPage() {
             </Button>
           </div>
           {brokerResult ? <Notice tone={brokerResult.ok ? "ok" : "err"}>{brokerResult.detail}</Notice> : null}
-        </section>
-
-        <section className="panel flex flex-col gap-4 p-5">
-          <div>
-            <h2 className="font-medium">WMS web login</h2>
-            <p className="mt-2 text-secondary">
-              Used by Create in WMS to add products. The password is stored on this station and is never shown again or written into the source tree.
-            </p>
-          </div>
-          <Field label="WMS address">
-            <TextInput className="num" value={form.wms_base_url} onChange={(event) => patch({ wms_base_url: event.target.value })} />
-          </Field>
-          <Field label="Username">
-            <TextInput className="num" autoComplete="off" value={form.wms_username} onChange={(event) => patch({ wms_username: event.target.value })} />
-          </Field>
-          <Field label="Password" hint={form.wms_password_set ? "A password is saved. Leave blank to keep it" : "Entered here, not stored in source"}>
-            <TextInput
-              type="password"
-              autoComplete="new-password"
-              value={form.wms_password}
-              placeholder={form.wms_password_set ? "Saved on this station" : ""}
-              onChange={(event) => patch({ wms_password: event.target.value })}
-            />
-          </Field>
-          {form.wms_password_set ? (
-            <button
-              type="button"
-              className="press self-start text-[13px] text-secondary hover:text-ink"
-              onClick={() => saveSettings({ clear_wms_password: true }).then((saved) => setForm(fromSettings(saved)))}
-            >
-              Clear saved password
-            </button>
-          ) : null}
-          <div className="flex flex-wrap gap-2">
-            <Button type="button" tone="quiet" onClick={onTestWms} disabled={busy}>
-              Test WMS login
-            </Button>
-          </div>
-          {wmsResult ? <Notice tone={wmsResult.ok ? "ok" : "err"}>{wmsResult.detail}</Notice> : null}
         </section>
       </div>
       <div className="flex flex-wrap items-center gap-4">
