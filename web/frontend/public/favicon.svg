@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+  <title>Smart Manufacturing Lab Auto-Sorting Machine</title>
+  <!-- dark graphite app tile with hairline border -->
+  <rect x="0.5" y="0.5" width="31" height="31" rx="6" fill="#16191E" stroke="#2E3440" stroke-width="1"/>
+  <!-- standby diverted lane -->
+  <path d="M15.121 20.5 L19.621 25 L29 25 L29 28 L18.379 28 L12.379 22 L13.621 22 Z" fill="#7B8494"/>
+  <!-- active sorted path: infeed, 45 degree diverter, sorted output lane -->
+  <path d="M3 19 L12.379 19 L18.379 13 L29 13 L29 16 L19.621 16 L13.621 22 L3 22 Z" fill="#E8EAED"/>
+  <!-- SKU block routed onto the active lane -->
+  <rect x="21" y="4" width="6" height="6" fill="#E8EAED"/>
+</svg>

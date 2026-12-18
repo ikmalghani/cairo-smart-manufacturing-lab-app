@@ -4,6 +4,7 @@ import { Link, NavLink, Outlet, useLocation } from "react-router-dom";
 import { GUIDE_SECTIONS, GuideLink } from "../pages/GuidePage";
 import { getStatus } from "../api";
 import type { Status } from "../types";
+import logoMark from "../assets/smart-mfr-asm-logo.svg";
 
 const NAV = [
   { to: "/connect", label: "Connect", icon: Cable, end: false },
@@ -61,7 +62,10 @@ export function Shell() {
     <div className="flex min-h-screen flex-col bg-page text-ink md:h-screen md:min-h-0 md:flex-row">
       <aside className="flex w-full shrink-0 flex-col border-b border-[rgba(237,237,237,0.08)] bg-sidebar md:h-screen md:w-[240px] md:border-b-0 md:border-r">
         <div className="px-4 pb-3 pt-5">
-          <div className="text-[15px] font-medium">Smart Mfr Lab ASM App</div>
+          <div className="flex items-center gap-2">
+            <img src={logoMark} alt="" aria-hidden="true" className="h-6 w-6 shrink-0" />
+            <div className="text-[15px] font-medium">Smart Mfr Lab ASM App</div>
+          </div>
           <div className="num mt-1 text-[12px] text-muted">
             {status ? `${status.pi_host}:${status.pi_port}` : "10.20.21.18:8090"}
           </div>
